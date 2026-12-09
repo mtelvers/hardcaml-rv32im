@@ -1,0 +1,8 @@
+; Simulation against QEMU: ELF loading, QEMU's trace, and the lockstep
+; runner.
+
+(library
+ (name doom_sim)
+ (libraries doom_fpga hardcaml base stdio)
+ (preprocess
+  (pps ppx_hardcaml ppx_jane)))

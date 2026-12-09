@@ -1,0 +1,7 @@
+_build/
+fpga/build*/
+scratch/
+.Xil/
+journal.md
+*.wad
+test/programs/out/

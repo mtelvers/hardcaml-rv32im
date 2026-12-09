@@ -1,0 +1,12 @@
+; The programs and their QEMU traces are built on the host by
+; test/programs/build.sh (the RISC-V compiler and QEMU aren't in the day10
+; container).
+
+(library
+ (name doom_fpga_test)
+ (libraries doom_fpga doom_sim hardcaml base stdio)
+ (inline_tests
+  (deps
+   (glob_files programs/out/*)))
+ (preprocess
+  (pps ppx_jane ppx_expect)))
