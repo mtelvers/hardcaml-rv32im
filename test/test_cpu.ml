@@ -57,3 +57,43 @@ let%expect_test "sort: recursion and the stack" =
     fffffe19 0000000e 000001f1 sorted
     |}]
 ;;
+
+let%expect_test "the official riscv-tests: rv32ui and rv32um" =
+  (* Built by test/riscv-tests/build.sh from a riscv-tests checkout. *)
+  let names =
+    Stdlib.Sys.readdir "programs/out"
+    |> Array.to_list
+    |> List.filter_map ~f:(String.chop_suffix ~suffix:".elf")
+    |> List.filter ~f:(String.is_prefix ~prefix:"rv32u")
+    |> List.sort ~compare:String.compare
+  in
+  let passed = ref 0 in
+  List.iter names ~f:(fun name ->
+    let t =
+      Lockstep.run
+        ~elf:("programs/out/" ^ name ^ ".elf")
+        ~trace:("programs/out/" ^ name ^ ".trace")
+        ()
+    in
+    match t.outcome with
+    | Exited { value = 0x5555; trace_ends_here = true; _ } -> Int.incr passed
+    | outcome -> Stdio.print_s [%sexp (name : string), (outcome : Lockstep.outcome)]);
+  Stdio.printf "%d of %d pass\n" !passed (List.length names);
+  [%expect {| 50 of 50 pass |}]
+;;
+
+let%expect_test "libc_test: picolibc (printf, soft-float, malloc, qsort, setjmp)" =
+  (* Built by test/picolibc/build.sh. *)
+  run "libc_test";
+  [%expect {|
+    ((Exited (steps 43251) (value 21845) (trace_ends_here true))
+     (t.cycles 116314) "output as QEMU's" true)
+    hello from picolibc: -42 42 beef str z     7|7    |00007
+    long long: -1234567890123 123456789abc
+    float: 3.142 1.234568e+04 0.0001
+    snprintf: abc-123 (7) strlen 7 strcmp 0
+    qsort: 1 495 990
+    malloc'd string string
+    longjmp returned 17
+    |}]
+;;
