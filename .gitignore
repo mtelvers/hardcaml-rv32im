@@ -6,3 +6,4 @@ journal.md
 *.wad
 test/programs/out/
 tools/pi.conf
+doom/out/
