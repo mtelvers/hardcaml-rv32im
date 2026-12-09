@@ -31,10 +31,11 @@
    program and 0xFE 'X' stops it.
 
    The program's devices (QEMU virt's addresses, so programs run there too):
-   - UART at 0x10000000: writing its first register sends a byte (the core
-     waits if the 64-byte output buffer is full); reading it takes a byte
-     the host sent; its line status register (0x10000005) says whether
-     there's input (bit 0) and room for output (bits 5, 6);
+   - UART at 0x10000000: writing its first register sends a byte (dropped
+     if the 64-byte output buffer is full: check first, as for a 16550);
+     reading it takes a byte the host sent; its line status register
+     (0x10000005) says whether there's input (bit 0) and room for output
+     (bits 5, 6);
    - the test device at 0x100000: writing it stops the program;
    - a 64-bit timer at 0x0200BFF8 (CLINT's mtime), counting at 10 MHz;
    - video at 0x40000000: a 320x200 framebuffer, palette and frame count
@@ -150,7 +151,7 @@ let create_with
   ?(timeout = 5_000_000)
   ?(memory = System.Bram { words = 64 * 1024 })
   ?(dram = no_dram)
-  ?(cycles_per_tick = 5) (* 50 MHz / 10 MHz *)
+  ?(clock_mhz = 50)
   (i : _ I.t)
   : _ O.t * _ * _ To_dram.t
   =
@@ -213,12 +214,15 @@ let create_with
   let prog_out_pop = Variable.wire ~default:gnd in
   let prog_out = fifo ~capacity:64 ~wr:prog_out_push ~d:prog_out_data ~rd:prog_out_pop.value in
   (* The timer: 10 MHz, from a prescaler. *)
-  let tick = Variable.reg spec ~width:(Int.ceil_log2 (cycles_per_tick + 1)) in
+  (* 10 ticks per [clock_mhz] cycles. *)
+  let tick = Variable.reg spec ~width:(Int.ceil_log2 (clock_mhz + 10)) in
   let mtime = Variable.reg spec ~width:64 in
   (* RAM addresses: byte address -> word index. *)
   let ram_word a = srl (a -: of_int ~width:32 System.ram_base) 2 in
   let video_write = Video.Write.Of_signal.wires () in
-  let video = Video.create ~clock:i.clock ~clear:reset video_write in
+  let video =
+    Video.create ~cycles_per_pixel:(clock_mhz / 25) ~clock:i.clock ~clear:reset video_write
+  in
   let keyboard = Ps2.create spec ~ps2_clk:i.ps2_clk ~ps2_data:i.ps2_data in
   let key_pop = wire 1 in
   let keys = fifo ~capacity:64 ~wr:keyboard.valid ~d:keyboard.data ~rd:key_pop in
@@ -285,7 +289,7 @@ let create_with
                         (mux2 (word ==:. keyboard_base / 4) key (zero 32))))))
         in
         { System.Response.rdata
-        ; stall = bus.write_request &: uart_data &: prog_out.full
+        ; stall = gnd
         })
   in
   let cpu = system.cpu in
@@ -312,9 +316,9 @@ let create_with
   compile
     [ (* The timer and the counters. *)
       if_
-        (tick.value ==:. cycles_per_tick - 1)
-        [ tick <--. 0; mtime <-- mtime.value +:. 1 ]
-        [ tick <-- tick.value +:. 1 ]
+        (tick.value +:. 10 >=:. clock_mhz)
+        [ tick <-- tick.value +:. 10 -:. clock_mhz; mtime <-- mtime.value +:. 1 ]
+        [ tick <-- tick.value +:. 10 ]
     ; (* Not after the exit, while the program spins and its output drains. *)
       when_ (cpu.running &: ~:(exited.value)) [ cycles <-- cycles.value +:. 1 ]
     ; when_ (cpu.at_instruction &: ~:(exited.value)) [ instret <-- instret.value +:. 1 ]
@@ -536,8 +540,8 @@ let create_with
     }
 ;;
 
-let create ?clocks_per_bit ?timeout ?cycles_per_tick i =
-  let o, _, _ = create_with ?clocks_per_bit ?timeout ?cycles_per_tick i in
+let create ?clocks_per_bit ?timeout ?clock_mhz i =
+  let o, _, _ = create_with ?clocks_per_bit ?timeout ?clock_mhz i in
   o
 ;;
 

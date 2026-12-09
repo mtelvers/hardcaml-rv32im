@@ -1,6 +1,6 @@
 (* A 320x200, 256-colour framebuffer on the VGA port, as VGA's mode 13h:
-   each pixel drawn as 2x2, giving 640x400 at 70 Hz (a 25 MHz pixel clock
-   from the 50 MHz system clock, so a pixel every other cycle).
+   each pixel drawn as 2x2, giving 640x400 at 70 Hz (a 25 MHz pixel clock:
+   a pixel every [cycles_per_pixel] cycles of the system clock).
 
    The program sees (offsets from the device's base):
    - 0x00000-0x0F9FF  the framebuffer, a byte per pixel, rows of 320; write
@@ -56,18 +56,19 @@ module O = struct
   [@@deriving hardcaml]
 end
 
-let create ~clock ~clear (w : _ Write.t) : _ O.t =
+let create ?(cycles_per_pixel = 2) ~clock ~clear (w : _ Write.t) : _ O.t =
   let spec = Reg_spec.create ~clock ~clear () in
   let free = Reg_spec.create ~clock () in
   let open Always in
-  let pixel_enable = Variable.reg spec ~width:1 in
+  let divider = Variable.reg spec ~width:(Int.ceil_log2 (cycles_per_pixel + 1)) in
+  let pixel_enable = divider.value ==:. cycles_per_pixel - 1 in
   let h = Variable.reg spec ~width:10 in
   let v = Variable.reg spec ~width:9 in
   let frame = Variable.reg spec ~width:32 in
   compile
-    [ pixel_enable <-- ~:(pixel_enable.value)
+    [ divider <-- mux2 pixel_enable (zero (Signal.width divider.value)) (divider.value +:. 1)
     ; when_
-        pixel_enable.value
+        pixel_enable
         [ if_
             (h.value ==:. h_total - 1)
             [ h <--. 0
@@ -137,6 +138,6 @@ let create ~clock ~clear (w : _ Write.t) : _ O.t =
   ; hsync = delay (delay hsync)
   ; vsync = delay (delay vsync)
   ; frame = frame.value
-  ; pixel = delay (delay (active &: pixel_enable.value))
+  ; pixel = delay (delay (active &: pixel_enable))
   }
 ;;

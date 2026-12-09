@@ -161,7 +161,7 @@ let%expect_test "load hello over the UART and run it" =
   run_program link "hello";
   [%expect {|
     "Hello, RISC-V!\n"
-    (true 0x5555 81 false)
+    (true 0x5555 128 false)
     |}]
 ;;
 
@@ -170,7 +170,7 @@ let%expect_test "the program's input: echo in upper case" =
   run_program link "board_echo" ~input:"hello, board\n";
   [%expect {|
     "echo> HELLO, BOARD\n"
-    (true 0x5555 442 false)
+    (true 0x5555 416 false)
     |}]
 ;;
 
@@ -232,7 +232,7 @@ let%expect_test "video: draw over the UART-loaded program, read the VGA outputs"
         Stdio.Out_channel.output_char oc (Char.of_int_exn (c land 15)))));
   [%expect {|
     "drawn\n"
-    (true 0x5555 1014505 false)
+    (true 0x5555 884087 false)
     pixels 256000, lines 447, hsync 192 cycles
     wrong pixels: 0
     |}]
@@ -251,7 +251,7 @@ let%expect_test "keyboard: scan codes from PS/2 to the program" =
   run_program link "board_keys";
   [%expect {|
     "press keys; Esc to finish\n1c\nf0 1c\ne0 74\ne0 f0 74\n76\nf0 76\n"
-    (true 0x5555 457 false)
+    (true 0x5555 702 false)
     |}]
 ;;
 
@@ -268,9 +268,9 @@ let%expect_test "with DDR2 (simulated) behind the cache: load, run, read back" =
   Stdio.print_s [%sexp (Protocol.read link ~address:0x8000_1200 ~words:1 : Int.Hex.t array)];
   [%expect {|
     "Hello, RISC-V!\n"
-    (true 0x5555 81 false)
+    (true 0x5555 128 false)
     "echo> THROUGH THE CACHE\n"
-    (true 0x5555 546 false)
+    (true 0x5555 488 false)
     (0x4030201 0x8070605)
     (0xddccbbaa)
     |}]

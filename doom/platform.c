@@ -45,6 +45,7 @@
 
 static int uart_putc(char c, FILE *file) {
   (void)file;
+  while (!(UART[5] & 0x20)) {} /* room, as for a 16550 */
   UART[0] = (uint8_t)c;
   return (uint8_t)c;
 }
@@ -110,7 +111,7 @@ ssize_t read(int fd, void *buf, size_t n) {
 
 ssize_t write(int fd, const void *buf, size_t n) {
   if (fd != 1 && fd != 2) return -1;
-  for (size_t k = 0; k < n; k++) UART[0] = ((const uint8_t *)buf)[k];
+  for (size_t k = 0; k < n; k++) uart_putc(((const char *)buf)[k], NULL);
   return n;
 }
 

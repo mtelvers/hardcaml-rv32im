@@ -7,9 +7,12 @@
         the result M is writing this cycle bypassed in);
    - X  execute: the ALU, branches and jumps, load and store requests;
    - M  memory: load data arrives; the result is written back.
-   M's result is forwarded to X, so nothing waits for a register, loads
-   included. A taken branch or jump costs a cycle: X redirects the fetch
-   it is issuing that cycle, and the instruction in D is dropped.
+   M's result is forwarded to X, except a load's: an instruction using a
+   register the load in M is writing waits a cycle in X (taking the loaded
+   value into its operand registers meanwhile). Forwarding load data would
+   put the cache's RAM output, the address adder and the next request in
+   one cycle. A taken branch or jump costs a cycle: X redirects the fetch it
+   is issuing that cycle, and the instruction in D is dropped.
    Multiplication stays two cycles in X (the product registered out of the
    DSPs), division 34 (a 32-step shift-and-subtract divider); meanwhile D
    asks for its instruction again rather than keep it.
@@ -141,7 +144,10 @@ let create (i : _ I.t) : _ O.t =
     mux2 m_load.value loaded m_value.value
   in
   let m_writes = running.value &: m_valid.value &: m_we.value &: (m_rd.value <>:. 0) in
+  (* Into D's register read: anything M writes. *)
   let from_m r v = mux2 (m_writes &: (m_rd.value ==: r)) m_result v in
+  (* Into X: what X computed, not loaded data (see the top). *)
+  let from_m_alu r v = mux2 (m_writes &: ~:(m_load.value) &: (m_rd.value ==: r)) m_value.value v in
   (* The register file: two asynchronous read ports (distributed RAM), read
      in D at the arriving instruction's fields; one write port, from M. *)
   let rs1_of x = x.:[19, 15]
@@ -176,8 +182,15 @@ let create (i : _ I.t) : _ O.t =
   let imm_b = sresize (x.:[31, 31] @: x.:[7, 7] @: x.:[30, 25] @: x.:[11, 8] @: gnd) 32 in
   let imm_u = x.:[31, 12] @: zero 12 in
   let imm_j = sresize (x.:[31, 31] @: x.:[19, 12] @: x.:[20, 20] @: x.:[30, 21] @: gnd) 32 in
-  let a = from_m (rs1_of x) rs1v_x.value
-  and b = from_m (rs2_of x) rs2v_x.value in
+  let a = from_m_alu (rs1_of x) rs1v_x.value
+  and b = from_m_alu (rs2_of x) rs2v_x.value in
+  (* Waiting for a load in M. *)
+  let load_use =
+    x_valid.value
+    &: m_writes
+    &: m_load.value
+    &: ((m_rd.value ==: rs1_of x) |: (m_rd.value ==: rs2_of x))
+  in
   let is op = opcode ==:. op in
   let is_lui = is Op.lui
   and is_auipc = is Op.auipc
@@ -225,8 +238,8 @@ let create (i : _ I.t) : _ O.t =
   let taken = mux funct3 [ a ==: b; a <>: b; gnd; gnd; a <+ b; a >=+ b; a <: b; a >=: b ] in
   (* Multiply/divide: done this cycle? *)
   let m_done = (mstate.value ==:. Mstate.product) |: (mstate.value ==:. Mstate.quotient) in
-  let complete = ~:is_mop |: m_done in
-  let hold = x_valid.value &: is_mop &: ~:m_done in
+  let complete = (~:is_mop |: m_done) &: ~:load_use in
+  let hold = x_valid.value &: ((is_mop &: ~:m_done) |: load_use) in
   let leaves = running.value &: x_valid.value &: complete &: ~:bad in
   (* Results. *)
   let negate_if c v = mux2 c (zero 32 -: v) v in
@@ -313,9 +326,15 @@ let create (i : _ I.t) : _ O.t =
             ; m_load <-- is_load
             ; m_load_ofs <-- sel_bottom load_addr 2
             ; m_load_funct3 <-- funct3
-            ; (* Multiply/divide. *)
+            ; (* The loaded value, for the instruction waiting for it. *)
               when_
-                (x_valid.value &: is_mop)
+                load_use
+                [ rs1v_x <-- from_m (rs1_of x) rs1v_x.value
+                ; rs2v_x <-- from_m (rs2_of x) rs2v_x.value
+                ]
+            ; (* Multiply/divide (not while waiting for a load). *)
+              when_
+                (x_valid.value &: is_mop &: ~:load_use)
                 [ switch
                     mstate.value
                     [ ( of_int ~width:2 Mstate.first

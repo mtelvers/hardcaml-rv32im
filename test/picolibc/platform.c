@@ -8,7 +8,8 @@
 
 static int uart_putc(char c, FILE *file) {
   (void)file;
-  *UART = (unsigned char)c;
+  while (!(UART[5] & 0x20)) {} /* room, as for a 16550 */
+  UART[0] = (unsigned char)c;
   return (unsigned char)c;
 }
 
