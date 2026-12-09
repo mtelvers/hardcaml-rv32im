@@ -1,0 +1,8 @@
+; The host side: what talks to the board (no Hardcaml, so it builds on the
+; Raspberry Pi the board is plugged into).
+
+(library
+ (name doom_host)
+ (libraries base stdio)
+ (preprocess
+  (pps ppx_jane)))

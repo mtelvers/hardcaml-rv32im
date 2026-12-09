@@ -5,6 +5,8 @@
 # in the day10 container.
 #
 #   test/programs/build.sh [NAME...]     default: every *.c here except rt.c
+#
+# Programs named board_* wait for input on the UART, so they have no trace.
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p out
@@ -15,6 +17,7 @@ fi
 for n in "${names[@]}"; do
   riscv64-unknown-elf-gcc -march=rv32im -mabi=ilp32 -O2 -nostdlib -ffreestanding \
     -fno-builtin -Wl,--no-warn-rwx-segments -T link.ld start.S rt.c "$n.c" -lgcc -o "out/$n.elf"
+  if [[ $n == board_* ]]; then echo "$n: built (no trace)"; continue; fi
   timeout 60 qemu-system-riscv32 -M virt -bios none -kernel "out/$n.elf" -nographic \
     -accel tcg,one-insn-per-tb=on -d cpu,nochain -D "out/$n.log" > "out/$n.expected" < /dev/null
   grep -E '^ (pc|x[0-9])' "out/$n.log" > "out/$n.trace"

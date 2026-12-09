@@ -1,0 +1,4 @@
+# The Raspberry Pi the board is plugged into: copy to tools/pi.conf (which
+# git ignores) and fill in.
+PI_HOST=user@raspberrypi
+PI_PORT=22

@@ -3,6 +3,6 @@
 
 (library
  (name doom_sim)
- (libraries doom_fpga hardcaml base stdio)
+ (libraries doom_fpga doom_host hardcaml base stdio)
  (preprocess
   (pps ppx_hardcaml ppx_jane)))

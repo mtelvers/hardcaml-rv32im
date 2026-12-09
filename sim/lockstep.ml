@@ -5,7 +5,8 @@
 open! Base
 open Hardcaml
 open Doom_fpga
-module Sim = Cyclesim.With_interface (System.I) (System.O)
+open Doom_host
+module Sim = Cyclesim.With_interface (System.I) (Qemu_system.O)
 
 type outcome =
   | Exited of
@@ -46,9 +47,10 @@ let run ?(max_cycles = 10_000_000) ?(ram_words = 64 * 1024) ~elf ~trace () =
   let elf = Elf.read elf in
   let reference = Qemu_trace.read trace in
   if Array.is_empty reference then failwith "the trace never reaches 0x80000000";
-  let sim = Sim.create ~config:Cyclesim.Config.trace_all (System.create ~ram_words) in
+  let sim = Sim.create ~config:Cyclesim.Config.trace_all (Qemu_system.create ~ram_words) in
   let i = Cyclesim.inputs sim
-  and o = Cyclesim.outputs sim in
+  and o = (Cyclesim.outputs sim).system
+  and dev = (Cyclesim.outputs sim).devices in
   let memory name = Option.value_exn (Cyclesim.lookup_mem_by_name sim name) in
   let lanes = Array.init 4 ~f:(fun n -> memory (Printf.sprintf "ram%d" n)) in
   let regs = memory "regs" in
@@ -85,13 +87,13 @@ let run ?(max_cycles = 10_000_000) ?(ram_words = 64 * 1024) ~elf ~trace () =
                { step; pc; what = "x" ^ Int.to_string n ^ "/" ^ reg_names.(n); expected = r.regs.(n); got = v }))
   in
   let rec loop ~cycles ~steps =
-    if get o.uart_valid = 1 then Buffer.add_char output (Char.of_int_exn (get o.uart_data));
-    if get o.exit_valid = 1
+    if get dev.uart_valid = 1 then Buffer.add_char output (Char.of_int_exn (get dev.uart_data));
+    if get dev.exit_valid = 1
     then
       ( cycles
       , Exited
           { steps
-          ; value = get o.exit_value
+          ; value = get dev.exit_value
           ; trace_ends_here =
               (* QEMU stops a little after the write to the test device: any
                  entries left are the program's final jump to itself. *)

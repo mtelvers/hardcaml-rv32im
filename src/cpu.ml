@@ -41,6 +41,9 @@ module O = struct
     ; dmem_addr : 'a [@bits 32] (* byte address; the word is addr / 4 *)
     ; dmem_wdata : 'a [@bits 32] (* already in its byte lanes *)
     ; dmem_wstrb : 'a [@bits 4]
+    ; dmem_write_request : 'a
+      (* [dmem_we] before the stall gates it: a device may stall the core on
+         it, where gating it by the stall would be a loop *)
     ; running : 'a
     ; halted : 'a
     ; illegal : 'a (* halted on an instruction it doesn't implement *)
@@ -323,6 +326,7 @@ let create (i : _ I.t) : _ O.t =
   ; dmem_addr = dmem_addr.value
   ; dmem_wdata = dmem_wdata.value
   ; dmem_wstrb = dmem_wstrb.value
+  ; dmem_write_request = dmem_we.value
   ; running = ~:(sm.is Idle) &: ~:(sm.is Halted)
   ; halted = sm.is Halted
   ; illegal = illegal.value
