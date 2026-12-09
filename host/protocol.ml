@@ -94,7 +94,7 @@ type status =
 
 let status link =
   link.send (packet 'S' ~address:0 ~data:0);
-  let r = link.receive 24 in
+  let r = link.receive 32 in
   let flags = Char.to_int r.[0] in
   { has_dram = flags land 128 <> 0
   ; dram_ready = flags land 64 <> 0
@@ -104,9 +104,9 @@ let status link =
   ; exited = flags land 8 <> 0
   ; pc = get_be32 r 4
   ; instruction = get_be32 r 8
-  ; cycles = get_be32 r 12
-  ; instructions = get_be32 r 16
-  ; exit_value = get_be32 r 20
+  ; cycles = (get_be32 r 12 lsl 32) lor get_be32 r 16
+  ; instructions = (get_be32 r 20 lsl 32) lor get_be32 r 24
+  ; exit_value = get_be32 r 28
   }
 ;;
 

@@ -9,9 +9,10 @@
         each, little-endian (as they are in memory), with no framing
    'B'  read [data] words from [address]        -> 4 bytes each, little-endian
    'G'  start the core at 0x80000000: from here on, see below
-   'S'  status                                   -> 24 bytes, big-endian:
+   'S'  status                                   -> 32 bytes, big-endian:
         flags (bit 0 running, 1 halted, 2 illegal instruction, 3 exited),
-        3 zero bytes, pc, instruction, cycles, instructions, exit value
+        3 zero bytes, pc, instruction, cycles (8 bytes), instructions (8),
+        exit value
    'X'  stop the core
    'P'  ping                                     -> "RV32"
    'W'  write DDR2 controller register [address] (a byte address) -> "k"
@@ -142,7 +143,7 @@ let no_dram =
 ;;
 
 let escape = 0xFE
-let response_bytes = 24
+let response_bytes = 32
 
 let create_with
   ?(clocks_per_bit = 25)
@@ -177,7 +178,7 @@ let create_with
   let peek_addr = reg 32 in
   let peek_left = reg 16 in
   let response = reg (8 * response_bytes) in
-  let to_send = reg 5 in
+  let to_send = reg 6 in
   let bulk_addr = reg 32 in
   let bulk_left = reg 16 in
   let bulk_word = reg 32 in
@@ -295,8 +296,8 @@ let create_with
     [ response <-- aligned; to_send <--. bytes; sm.set_next Respond ]
   in
   let done_ = [ received <--. 0; sm.set_next Receive ] in
-  let instret = reg 32 in
-  let cycles = reg 32 in
+  let instret = reg 64 in
+  let cycles = reg 64 in
   let le32 w = concat_lsb (List.rev (split_lsb ~part_width:8 w)) in
   let known = [ 'D'; 'Y'; 'B'; 'G'; 'S'; 'X'; 'P'; 'W'; 'Q' ] in
   let has_dram =
@@ -503,7 +504,7 @@ let create_with
             ] )
         ]
     ];
-  let seven = Seven_seg.create spec instret.value in
+  let seven = Seven_seg.create spec (sel_bottom instret.value 32) in
   let segment n = seven.seg.:(n) in
   { O.led =
       concat_msb [ zero 12; exited.value; cpu.illegal; cpu.halted; cpu.running ]
