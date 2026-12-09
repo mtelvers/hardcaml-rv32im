@@ -28,7 +28,9 @@
      the host sent; its line status register (0x10000005) says whether
      there's input (bit 0) and room for output (bits 5, 6);
    - the test device at 0x100000: writing it stops the program;
-   - a 64-bit timer at 0x0200BFF8 (CLINT's mtime), counting at 10 MHz.
+   - a 64-bit timer at 0x0200BFF8 (CLINT's mtime), counting at 10 MHz;
+   - video at 0x40000000: a 320x200 framebuffer, palette and frame count
+     (see Video).
 
    LEDs: 0 running, 1 halted, 2 illegal instruction, 3 exited. The 7-segment
    display shows the instructions executed, in hex. *)
@@ -59,6 +61,11 @@ module O = struct
     ; cf : 'a [@rtlname "CF"]
     ; cg : 'a [@rtlname "CG"]
     ; dp : 'a [@rtlname "DP"]
+    ; vga_r : 'a [@bits 4] [@rtlname "VGA_R"]
+    ; vga_g : 'a [@bits 4] [@rtlname "VGA_G"]
+    ; vga_b : 'a [@bits 4] [@rtlname "VGA_B"]
+    ; vga_hs : 'a [@rtlname "VGA_HS"]
+    ; vga_vs : 'a [@rtlname "VGA_VS"]
     }
   [@@deriving hardcaml]
 end
@@ -81,16 +88,17 @@ end
 let uart_base = 0x1000_0000
 let test_base = 0x0010_0000
 let mtime_base = 0x0200_BFF8
+let video_base = 0x4000_0000
 let escape = 0xFE
 let response_bytes = 24
 
-let create
+let create_with_pixel
   ?(clocks_per_bit = 25)
   ?(timeout = 5_000_000)
   ?(ram_words = 64 * 1024)
   ?(cycles_per_tick = 5) (* 50 MHz / 10 MHz *)
   (i : _ I.t)
-  : _ O.t
+  : _ O.t * _
   =
   let open Always in
   (* The reset button (and, on the FPGA, the MMCM's LOCKED) synchronised. *)
@@ -151,6 +159,8 @@ let create
   let mtime = Variable.reg spec ~width:64 in
   (* RAM addresses: byte address -> word index. *)
   let ram_word a = srl (a -: of_int ~width:32 System.ram_base) 2 in
+  let video_write = Video.Write.Of_signal.wires () in
+  let video = Video.create ~clock:i.clock ~clear:reset video_write in
   let device_exit = wire 1
   and device_exit_value = wire 32 in
   let system, _bus =
@@ -171,6 +181,13 @@ let create
         prog_out_data <== sel_bottom bus.wdata 8;
         prog_in_pop <== (bus.re &: uart_data &: ~:(prog_in.empty));
         device_exit <== (bus.we &: at test_base);
+        Video.Write.Of_signal.assign
+          video_write
+          { we = bus.we &: (sel_top bus.addr 4 ==:. video_base lsr 28)
+          ; offset = sel_bottom bus.addr 18
+          ; wdata = bus.wdata
+          ; wstrb = bus.wstrb
+          };
         device_exit_value <== bus.wdata;
         let dspec = Reg_spec.create ~clock:i.clock () in
         let word = Signal.reg dspec (srl bus.addr 2) in
@@ -180,6 +197,7 @@ let create
         in
         let line_status = Signal.reg dspec (sll (uresize line_status 32) 8) in
         let mtime_v = Signal.reg dspec mtime.value in
+        let frame = Signal.reg dspec video.frame in
         let rdata =
           mux2
             (word ==:. uart_base / 4)
@@ -190,7 +208,13 @@ let create
                (mux2
                   (word ==:. mtime_base / 4)
                   (sel_bottom mtime_v 32)
-                  (mux2 (word ==:. (mtime_base + 4) / 4) (sel_top mtime_v 32) (zero 32))))
+                  (mux2
+                     (word ==:. (mtime_base + 4) / 4)
+                     (sel_top mtime_v 32)
+                     (mux2
+                        (word ==:. (video_base + Video.frame_offset) / 4)
+                        frame
+                        (zero 32)))))
         in
         { System.Response.rdata
         ; stall = bus.write_request &: uart_data &: prog_out.full
@@ -405,8 +429,32 @@ let create
   ; cf = segment 5
   ; cg = segment 6
   ; dp = vdd
-  }
+  ; vga_r = video.red
+  ; vga_g = video.green
+  ; vga_b = video.blue
+  ; vga_hs = video.hsync
+  ; vga_vs = video.vsync
+  }, video.pixel
 ;;
+
+let create ?clocks_per_bit ?timeout ?ram_words ?cycles_per_tick i =
+  fst (create_with_pixel ?clocks_per_bit ?timeout ?ram_words ?cycles_per_tick i)
+;;
+
+(* For simulation: the board, and when a visible pixel is on the VGA
+   outputs. *)
+module With_pixel = struct
+  type 'a t =
+    { board : 'a O.t
+    ; pixel : 'a
+    }
+  [@@deriving hardcaml]
+
+  let create ?clocks_per_bit i =
+    let board, pixel = create_with_pixel ?clocks_per_bit i in
+    { board; pixel }
+  ;;
+end
 
 (* On the FPGA: clocked at 50 MHz from the MMCM, held in reset until it
    locks. The UART runs at 2 Mbaud: 25 clocks per bit. *)
