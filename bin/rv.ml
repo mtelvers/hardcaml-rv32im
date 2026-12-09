@@ -6,7 +6,7 @@
          exit with its status (0 for 0x5555, else the code in the upper half
          of what it wrote to the test device). ARGs are written at
          0x86FFF000 as "ARGS" and NUL-terminated words, ending with an empty
-         one (see doom/platform.c).
+         one (see doom/platform.c); with none, a zero word is.
      rv ping
 
    A board with DDR2 has it initialised first, if it isn't already.
@@ -155,12 +155,13 @@ let run path ~files ~args =
     List.iter files ~f:(fun (data, address) ->
       Stdio.eprintf "[rv] loading %d bytes at %#x\n%!" (String.length data) address;
       Protocol.write link ~address data);
-    if not (List.is_empty args)
-    then
-      Protocol.write
-        link
-        ~address:args_address
-        ("ARGS" ^ String.concat (List.map args ~f:(fun a -> a ^ "\000")) ^ "\000");
+    (* Always: memory (the DDR2) keeps the last run's otherwise. *)
+    Protocol.write
+      link
+      ~address:args_address
+      (if List.is_empty args
+       then "\000\000\000\000"
+       else "ARGS" ^ String.concat (List.map args ~f:(fun a -> a ^ "\000")) ^ "\000");
     if not (Protocol.ping link) then failwith "the board didn't answer after loading";
     let t1 = Unix.gettimeofday () in
     link.send Protocol.go;
