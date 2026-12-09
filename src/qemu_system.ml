@@ -11,10 +11,10 @@ module O = struct
   [@@deriving hardcaml]
 end
 
-let create ~ram_words (i : _ System.I.t) : _ O.t =
+let create ~memory (i : _ System.I.t) : _ O.t =
   let devices_o = ref None in
   let system, _bus =
-    System.create ~ram_words i ~devices:(fun bus ->
+    System.create ~memory i ~devices:(fun bus ->
       let response, o = System.Qemu_devices.create ~clock:i.clock bus in
       devices_o := Some o;
       response)

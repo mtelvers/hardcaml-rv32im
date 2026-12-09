@@ -14,6 +14,13 @@
         3 zero bytes, pc, instruction, cycles, instructions, exit value
    'X'  stop the core
    'P'  ping                                     -> "RV32"
+   'W'  write DDR2 controller register [address] (a byte address) -> "k"
+   'Q'  read DDR2 controller register [address]                  -> 4 bytes
+
+   Status flags bit 7: memory is DDR2 (behind a cache; the host must
+   initialise it with 'W' and 'Q' first, see Doom_host.Ddr_init); bit 6:
+   the DDR2 is initialised. Commands wait for memory to be idle (a cache
+   miss can hold it for a while).
 
    While the core runs, the link is the program's terminal: bytes the
    program writes to its UART go to the host as they are, and bytes from the
@@ -88,6 +95,7 @@ module State = struct
     | Run
     | Stop_escape
     | Stop_code
+    | Register
   [@@deriving compare, enumerate, sexp_of]
 end
 
@@ -96,16 +104,54 @@ let test_base = 0x0010_0000
 let mtime_base = 0x0200_BFF8
 let video_base = 0x4000_0000
 let keyboard_base = 0x4003_0000
+(* The DDR2 side (Board_ddr), or nothing (block RAM). *)
+module To_dram = struct
+  type 'a t =
+    { mem_valid : 'a
+    ; mem_we : 'a
+    ; mem_addr : 'a [@bits 32]
+    ; mem_wdata : 'a [@bits 256]
+    ; csr_start : 'a
+    ; csr_we : 'a
+    ; csr_addr : 'a [@bits 32]
+    ; csr_wdata : 'a [@bits 32]
+    }
+  [@@deriving hardcaml]
+end
+
+module From_dram = struct
+  type 'a t =
+    { mem_ready : 'a
+    ; mem_rvalid : 'a
+    ; mem_rdata : 'a [@bits 256]
+    ; csr_done : 'a
+    ; csr_rdata : 'a [@bits 32]
+    ; init_done : 'a (* synchronised to the board's clock *)
+    }
+  [@@deriving hardcaml]
+end
+
+let no_dram =
+  { From_dram.mem_ready = gnd
+  ; mem_rvalid = gnd
+  ; mem_rdata = zero 256
+  ; csr_done = vdd
+  ; csr_rdata = zero 32
+  ; init_done = gnd
+  }
+;;
+
 let escape = 0xFE
 let response_bytes = 24
 
-let create_with_pixel
+let create_with
   ?(clocks_per_bit = 25)
   ?(timeout = 5_000_000)
-  ?(ram_words = 64 * 1024)
+  ?(memory = System.Bram { words = 64 * 1024 })
+  ?(dram = no_dram)
   ?(cycles_per_tick = 5) (* 50 MHz / 10 MHz *)
   (i : _ I.t)
-  : _ O.t * _
+  : _ O.t * _ * _ To_dram.t
   =
   let open Always in
   (* The reset button (and, on the FPGA, the MMCM's LOCKED) synchronised. *)
@@ -136,9 +182,13 @@ let create_with_pixel
   let bulk_left = reg 16 in
   let bulk_word = reg 32 in
   let bulk_bytes = reg 2 in
-  let load_we = Variable.wire ~default:gnd in
-  let load_addr = Variable.wire ~default:(zero 32) in
-  let load_data = Variable.wire ~default:(zero 32) in
+  (* A word for memory, held until memory takes it (in a cycle it isn't
+     busy). *)
+  let load_pending = reg 1 in
+  let load_addr = reg 32 in
+  let load_data = reg 32 in
+  let peek_re = Variable.wire ~default:gnd in
+  let csr_start = Variable.wire ~default:gnd in
   let start = Variable.wire ~default:gnd in
   let core_reset = Variable.wire ~default:gnd in
   let send = Variable.wire ~default:gnd in
@@ -175,14 +225,19 @@ let create_with_pixel
   and device_exit_value = wire 32 in
   let system, _bus =
     System.create
-      ~ram_words
+      ~memory
       { System.I.clock = i.clock
       ; clear = reset |: core_reset.value
+      ; memory_clear = reset
       ; start = start.value
-      ; load_we = load_we.value
+      ; load_we = load_pending.value
       ; load_addr = load_addr.value
       ; load_data = load_data.value
+      ; peek_re = peek_re.value
       ; peek_addr = ram_word peek_addr.value
+      ; mem_ready = dram.mem_ready
+      ; mem_rvalid = dram.mem_rvalid
+      ; mem_rdata = dram.mem_rdata
       }
       ~devices:(fun (bus : _ System.Bus.t) ->
         let at a = bus.addr ==:. a in
@@ -243,7 +298,16 @@ let create_with_pixel
   let instret = reg 32 in
   let cycles = reg 32 in
   let le32 w = concat_lsb (List.rev (split_lsb ~part_width:8 w)) in
-  let known = [ 'D'; 'Y'; 'B'; 'G'; 'S'; 'X'; 'P' ] in
+  let known = [ 'D'; 'Y'; 'B'; 'G'; 'S'; 'X'; 'P'; 'W'; 'Q' ] in
+  let has_dram =
+    match memory with
+    | Bram _ -> gnd
+    | Cached _ -> vdd
+  in
+  let busy = system.busy in
+  let load addr value =
+    [ load_pending <--. 1; load_addr <-- addr; load_data <-- value ]
+  in
   compile
     [ (* The timer and the counters. *)
       if_
@@ -254,6 +318,7 @@ let create_with_pixel
       when_ (cpu.running &: ~:(exited.value)) [ cycles <-- cycles.value +:. 1 ]
     ; when_ (cpu.at_instruction &: ~:(exited.value)) [ instret <-- instret.value +:. 1 ]
     ; when_ device_exit [ exited <--. 1; exit_value <-- device_exit_value ]
+    ; when_ ~:busy [ load_pending <--. 0 ]
     ; sm.switch
         [ ( Receive
           , [ idle <-- idle.value +:. 1
@@ -268,11 +333,11 @@ let create_with_pixel
                 ]
             ] )
         ; ( Command
-          , [ switch
+          , [ when_ ~:(load_pending.value |: busy) [ switch
                 command
-                [ ( char 'D'
-                  , [ load_we <-- vdd; load_addr <-- ram_word address; load_data <-- data ]
-                    @ done_ )
+                [ char 'D', load (ram_word address) data @ done_
+                ; char 'W', [ csr_start <-- vdd; received <--. 0; sm.set_next Register ]
+                ; char 'Q', [ csr_start <-- vdd; received <--. 0; sm.set_next Register ]
                 ; ( char 'Y'
                   , [ bulk_addr <-- ram_word address
                     ; bulk_left <-- sel_bottom data 16
@@ -304,7 +369,9 @@ let create_with_pixel
                     @ reply
                         ~bytes:response_bytes
                         (concat_msb
-                           [ zero 4
+                           [ has_dram
+                           ; dram.init_done
+                           ; zero 2
                            ; exited.value
                            ; cpu.illegal
                            ; cpu.halted
@@ -324,30 +391,39 @@ let create_with_pixel
             ; when_
                 (List.fold known ~init:vdd ~f:(fun acc c -> acc &: (command <>: char c)))
                 done_
+            ] ] )
+        ; ( Register
+          , [ when_
+                dram.csr_done
+                [ if_
+                    (command ==: char 'W')
+                    (reply ~bytes:1 (char 'k'))
+                    (reply ~bytes:4 dram.csr_rdata)
+                ]
             ] )
         ; (* Bulk write: words little-endian, as they are in memory. *)
           ( Bulk
           , [ idle <-- idle.value +:. 1
             ; when_ (idle.value ==:. timeout) [ received <--. 0; idle <--. 0; sm.set_next Receive ]
             ; when_
-                rx_valid
+                (rx_valid &: ~:(load_pending.value))
                 [ rx_take <-- vdd
                 ; idle <--. 0
                 ; bulk_word <-- rx_data @: bulk_word.value.:[31, 8]
                 ; bulk_bytes <-- bulk_bytes.value +:. 1
                 ; when_
                     (bulk_bytes.value ==:. 3)
-                    [ load_we <-- vdd
-                    ; load_addr <-- bulk_addr.value
-                    ; load_data <-- rx_data @: bulk_word.value.:[31, 8]
-                    ; bulk_addr <-- bulk_addr.value +:. 1
+                    (load bulk_addr.value (rx_data @: bulk_word.value.:[31, 8])
+                     @ [ bulk_addr <-- bulk_addr.value +:. 1
                     ; bulk_left <-- bulk_left.value -:. 1
                     ; when_ (bulk_left.value ==:. 1) [ received <--. 0; sm.set_next Receive ]
-                    ]
+                    ])
                 ]
             ] )
-        ; Peek_address, [ sm.set_next Peek_data ]
-        ; Peek_data, reply ~bytes:4 (le32 system.peek_data)
+        ; (* The read is taken in a cycle memory isn't busy; its answer is
+             there the next cycle memory isn't busy. *)
+          Peek_address, [ peek_re <-- vdd; when_ ~:busy [ sm.set_next Peek_data ] ]
+        ; Peek_data, [ when_ ~:busy (reply ~bytes:4 (le32 system.peek_data)) ]
         ; ( Respond
           , [ if_
                 (to_send.value ==:. 0)
@@ -446,11 +522,22 @@ let create_with_pixel
   ; vga_b = video.blue
   ; vga_hs = video.hsync
   ; vga_vs = video.vsync
-  }, video.pixel
+  }
+  , video.pixel
+  , { To_dram.mem_valid = system.mem_valid
+    ; mem_we = system.mem_we
+    ; mem_addr = system.mem_addr
+    ; mem_wdata = system.mem_wdata
+    ; csr_start = csr_start.value
+    ; csr_we = command ==: char 'W'
+    ; csr_addr = address
+    ; csr_wdata = data
+    }
 ;;
 
-let create ?clocks_per_bit ?timeout ?ram_words ?cycles_per_tick i =
-  fst (create_with_pixel ?clocks_per_bit ?timeout ?ram_words ?cycles_per_tick i)
+let create ?clocks_per_bit ?timeout ?cycles_per_tick i =
+  let o, _, _ = create_with ?clocks_per_bit ?timeout ?cycles_per_tick i in
+  o
 ;;
 
 (* For simulation: the board, and when a visible pixel is on the VGA
@@ -463,7 +550,7 @@ module With_pixel = struct
   [@@deriving hardcaml]
 
   let create ?clocks_per_bit i =
-    let board, pixel = create_with_pixel ?clocks_per_bit i in
+    let board, pixel, _ = create_with ?clocks_per_bit i in
     { board; pixel }
   ;;
 end

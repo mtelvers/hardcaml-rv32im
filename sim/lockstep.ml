@@ -43,33 +43,63 @@ let reg_names =
   |]
 ;;
 
-let run ?(max_cycles = 10_000_000) ?(ram_words = 64 * 1024) ~elf ~trace () =
+(* [memory]: the System's (block RAM by default). With a cache, the
+   backing memory has [backing_words] words and answers with [latency]. *)
+let run
+  ?(max_cycles = 10_000_000)
+  ?(memory = System.Bram { words = 64 * 1024 })
+  ?(backing_words = 1 lsl 20)
+  ?(latency = fun () -> 0)
+  ~elf
+  ~trace
+  ()
+  =
   let elf = Elf.read elf in
   let reference = Qemu_trace.read trace in
   if Array.is_empty reference then failwith "the trace never reaches 0x80000000";
-  let sim = Sim.create ~config:Cyclesim.Config.trace_all (Qemu_system.create ~ram_words) in
+  let sim = Sim.create ~config:Cyclesim.Config.trace_all (Qemu_system.create ~memory) in
   let i = Cyclesim.inputs sim
   and o = (Cyclesim.outputs sim).system
   and dev = (Cyclesim.outputs sim).devices in
-  let memory name = Option.value_exn (Cyclesim.lookup_mem_by_name sim name) in
-  let regs = memory "regs" in
-  (* Load the program, byte by byte into its lane. *)
+  let memory_named name = Option.value_exn (Cyclesim.lookup_mem_by_name sim name) in
+  let regs = memory_named "regs" in
+  (* Load the program: byte by byte into block RAM's lanes, or into the
+     backing memory. *)
+  let backing = Backing.create ~words:backing_words ~latency in
   List.iter elf.segments ~f:(fun { addr; data } ->
-    String.iteri data ~f:(fun k c ->
-      let a = addr + k - System.ram_base in
-      if a < 0 || a / 4 >= ram_words then failwith "program outside RAM";
-      let name, address = System.ram_cell a in
-      Cyclesim.Memory.of_bits
-        (memory name)
-        ~address
-        (Bits.of_int ~width:8 (Char.to_int c))));
+    match memory with
+    | Bram { words } ->
+      String.iteri data ~f:(fun k c ->
+        let a = addr + k - System.ram_base in
+        if a < 0 || a / 4 >= words then failwith "program outside RAM";
+        let name, address = System.ram_cell a in
+        Cyclesim.Memory.of_bits
+          (memory_named name)
+          ~address
+          (Bits.of_int ~width:8 (Char.to_int c)))
+    | Cached _ -> Backing.load backing ~offset:(addr - System.ram_base) data);
+  let cycle () =
+    (match memory with
+     | Bram _ -> ()
+     | Cached _ ->
+       Backing.step
+         backing
+         ~mem_valid:o.mem_valid
+         ~mem_we:o.mem_we
+         ~mem_addr:o.mem_addr
+         ~mem_wdata:o.mem_wdata
+         ~mem_ready:i.mem_ready
+         ~mem_rvalid:i.mem_rvalid
+         ~mem_rdata:i.mem_rdata);
+    Cyclesim.cycle sim
+  in
   (* Start from QEMU's state at 0x80000000 (what its boot ROM left). *)
   Array.iteri reference.(0).regs ~f:(fun n v ->
     Cyclesim.Memory.of_bits regs ~address:n (Bits.of_int ~width:32 v));
   let get s = Bits.to_int !s in
   let read_reg n = Bits.to_int (Cyclesim.Memory.to_bits regs ~address:n) in
   i.start := Bits.vdd;
-  Cyclesim.cycle sim;
+  cycle ();
   i.start := Bits.gnd;
   let output = Buffer.create 64 in
   let check step (r : Qemu_trace.step) =
@@ -116,10 +146,10 @@ let run ?(max_cycles = 10_000_000) ?(ram_words = 64 * 1024) ~elf ~trace () =
         match check steps reference.(steps) with
         | Some failure -> cycles, failure
         | None ->
-          Cyclesim.cycle sim;
+          cycle ();
           loop ~cycles:(cycles + 1) ~steps:(steps + 1))
     else (
-      Cyclesim.cycle sim;
+      cycle ();
       loop ~cycles:(cycles + 1) ~steps)
   in
   let cycles, outcome = loop ~cycles:0 ~steps:0 in

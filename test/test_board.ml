@@ -6,9 +6,34 @@ open! Base
 open Hardcaml
 open Doom_fpga
 open Doom_host
-module Sim = Cyclesim.With_interface (Board.I) (Board.With_pixel)
-
 let clocks_per_bit = 4
+
+(* The board with its DDR2 side as ports, for a simulated backing memory. *)
+module Full = struct
+  module I = struct
+    type 'a t =
+      { board : 'a Board.I.t
+      ; dram : 'a Board.From_dram.t [@rtlprefix "from_dram_"]
+      }
+    [@@deriving hardcaml]
+  end
+
+  module O = struct
+    type 'a t =
+      { board : 'a Board.O.t
+      ; pixel : 'a
+      ; to_dram : 'a Board.To_dram.t [@rtlprefix "to_dram_"]
+      }
+    [@@deriving hardcaml]
+  end
+
+  let create ~memory (i : _ I.t) : _ O.t =
+    let board, pixel, to_dram = Board.create_with ~clocks_per_bit ~memory ~dram:i.dram i.board in
+    { board; pixel; to_dram }
+  ;;
+end
+
+module Sim = Cyclesim.With_interface (Full.I) (Full.O)
 
 (* A [Protocol.link] that bit-bangs the simulated UART. *)
 let ps2_waveform = ref (Queue.create ())
@@ -29,10 +54,18 @@ let type_ps2 bytes =
     for _ = 1 to 200 do Queue.enqueue !ps2_waveform (true, true) done)
 ;;
 
-let simulated_board () =
-  let sim = Sim.create (Board.With_pixel.create ~clocks_per_bit) in
-  let i = Cyclesim.inputs sim
-  and o = (Cyclesim.outputs sim).board in
+let simulated_board ?(memory = System.Bram { words = 64 * 1024 }) () =
+  let sim = Sim.create (Full.create ~memory) in
+  let i = (Cyclesim.inputs sim).board
+  and dram = (Cyclesim.inputs sim).dram
+  and o = (Cyclesim.outputs sim).board
+  and to_dram = (Cyclesim.outputs sim).to_dram in
+  dram.csr_done := Bits.vdd;
+  let backing =
+    Doom_sim.Backing.create
+      ~words:(1 lsl 20)
+      ~latency:(Doom_sim.Backing.random_latency ~seed:1 ~max:8)
+  in
   i.cpu_resetn := Bits.vdd;
   i.uart_rx := Bits.vdd;
   i.ps2_clk := Bits.vdd;
@@ -50,6 +83,18 @@ let simulated_board () =
      | None ->
        i.ps2_clk := Bits.vdd;
        i.ps2_data := Bits.vdd);
+    (match memory with
+     | Bram _ -> ()
+     | Cached _ ->
+       Doom_sim.Backing.step
+         backing
+         ~mem_valid:to_dram.mem_valid
+         ~mem_we:to_dram.mem_we
+         ~mem_addr:to_dram.mem_addr
+         ~mem_wdata:to_dram.mem_wdata
+         ~mem_ready:dram.mem_ready
+         ~mem_rvalid:dram.mem_rvalid
+         ~mem_rdata:dram.mem_rdata);
     Cyclesim.cycle sim;
     let line = Bits.to_int !(o.uart_tx) in
     if !rx_count = 0
@@ -139,7 +184,7 @@ let%expect_test "read memory back" =
 (* One frame from the VGA outputs, 640x400 as 12-bit colours, from the
    start of the next vertical sync; and the sync timing seen meanwhile. *)
 let capture_frame (sim : Sim.t) =
-  let ({ board = o; pixel } : _ Board.With_pixel.t) = Cyclesim.outputs sim in
+  let ({ board = o; pixel; _ } : _ Full.O.t) = Cyclesim.outputs sim in
   let get s = Bits.to_int !s in
   let cycle () = Cyclesim.cycle sim in
   while get o.vga_vs = 0 do cycle () done;
@@ -207,5 +252,26 @@ let%expect_test "keyboard: scan codes from PS/2 to the program" =
   [%expect {|
     "press keys; Esc to finish\n1c\nf0 1c\ne0 74\ne0 f0 74\n76\nf0 76\n"
     (true 0x5555 457 false)
+    |}]
+;;
+
+let%expect_test "with DDR2 (simulated) behind the cache: load, run, read back" =
+  let memory = System.Cached { index_bits = 4; addr_bits = 20 } in
+  let link, _ = simulated_board ~memory () in
+  run_program link "hello";
+  run_program link "board_echo" ~input:"through the cache\n";
+  (* Written through the cache, then read back past it (16 lines: these
+     two addresses share one). *)
+  Protocol.write link ~address:0x8000_1000 "\x01\x02\x03\x04\x05\x06\x07\x08";
+  Protocol.write link ~address:0x8000_1200 "\xAA\xBB\xCC\xDD";
+  Stdio.print_s [%sexp (Protocol.read link ~address:0x8000_1000 ~words:2 : Int.Hex.t array)];
+  Stdio.print_s [%sexp (Protocol.read link ~address:0x8000_1200 ~words:1 : Int.Hex.t array)];
+  [%expect {|
+    "Hello, RISC-V!\n"
+    (true 0x5555 81 false)
+    "echo> THROUGH THE CACHE\n"
+    (true 0x5555 345 false)
+    (0x4030201 0x8070605)
+    (0xddccbbaa)
     |}]
 ;;
