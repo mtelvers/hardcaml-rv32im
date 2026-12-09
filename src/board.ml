@@ -214,8 +214,9 @@ let create
         (tick.value ==:. cycles_per_tick - 1)
         [ tick <--. 0; mtime <-- mtime.value +:. 1 ]
         [ tick <-- tick.value +:. 1 ]
-    ; when_ cpu.running [ cycles <-- cycles.value +:. 1 ]
-    ; when_ cpu.at_instruction [ instret <-- instret.value +:. 1 ]
+    ; (* Not after the exit, while the program spins and its output drains. *)
+      when_ (cpu.running &: ~:(exited.value)) [ cycles <-- cycles.value +:. 1 ]
+    ; when_ (cpu.at_instruction &: ~:(exited.value)) [ instret <-- instret.value +:. 1 ]
     ; when_ device_exit [ exited <--. 1; exit_value <-- device_exit_value ]
     ; sm.switch
         [ ( Receive

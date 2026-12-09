@@ -87,7 +87,7 @@ let%expect_test "load hello over the UART and run it" =
   run_program link "hello";
   [%expect {|
     "Hello, RISC-V!\n"
-    (true 0x5555 313 false)
+    (true 0x5555 81 false)
     |}]
 ;;
 
@@ -96,7 +96,7 @@ let%expect_test "the program's input: echo in upper case" =
   run_program link "board_echo" ~input:"hello, board\n";
   [%expect {|
     "echo> HELLO, BOARD\n"
-    (true 0x5555 390 false)
+    (true 0x5555 271 false)
     |}]
 ;;
 
