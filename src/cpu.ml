@@ -130,6 +130,10 @@ let create (i : _ I.t) : _ O.t =
     multiport_memory
       32
       ~name:"regs"
+        (* In LUTs: otherwise Vivado makes it a block RAM by taking the
+           instruction memory's output register as its address register,
+           and the instruction memory can't be a block RAM without it *)
+      ~attributes:[ Rtl_attribute.Vivado.Ram_style.distributed ]
       ~write_ports:
         [| { write_clock = i.clock
            ; write_address = rd

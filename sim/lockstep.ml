@@ -52,16 +52,16 @@ let run ?(max_cycles = 10_000_000) ?(ram_words = 64 * 1024) ~elf ~trace () =
   and o = (Cyclesim.outputs sim).system
   and dev = (Cyclesim.outputs sim).devices in
   let memory name = Option.value_exn (Cyclesim.lookup_mem_by_name sim name) in
-  let lanes = Array.init 4 ~f:(fun n -> memory (Printf.sprintf "ram%d" n)) in
   let regs = memory "regs" in
   (* Load the program, byte by byte into its lane. *)
   List.iter elf.segments ~f:(fun { addr; data } ->
     String.iteri data ~f:(fun k c ->
       let a = addr + k - System.ram_base in
       if a < 0 || a / 4 >= ram_words then failwith "program outside RAM";
+      let name, address = System.ram_cell a in
       Cyclesim.Memory.of_bits
-        lanes.(a % 4)
-        ~address:(a / 4)
+        (memory name)
+        ~address
         (Bits.of_int ~width:8 (Char.to_int c))));
   (* Start from QEMU's state at 0x80000000 (what its boot ROM left). *)
   Array.iteri reference.(0).regs ~f:(fun n v ->

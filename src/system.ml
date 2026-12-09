@@ -15,6 +15,15 @@ open Signal
 
 let ram_base = 0x8000_0000
 
+(* RAM is in banks of this many words (in each byte lane). *)
+let bank_words = 32 * 1024
+
+(* Where byte [offset] of RAM lives: the memory's name, and the index in it. *)
+let ram_cell offset =
+  let word = offset / 4 in
+  Printf.sprintf "ram%d_%d" (offset % 4) (word / bank_words), word % bank_words
+;;
+
 module I = struct
   type 'a t =
     { clock : 'a
@@ -76,28 +85,57 @@ let create ~ram_words ~devices (i : _ I.t) : _ O.t * _ =
   let in_ram a = msb a in
   let running = cpu.running in
   let ram_we = mux2 running (cpu.dmem_we &: in_ram cpu.dmem_addr) i.load_we in
-  let ram_waddr = mux2 running (word cpu.dmem_addr) (sel_bottom i.load_addr ram_bits) in
   let ram_wdata = mux2 running cpu.dmem_wdata i.load_data in
   let ram_wstrb = mux2 running cpu.dmem_wstrb (ones 4) in
-  let data_raddr = mux2 running (word cpu.dmem_addr) (sel_bottom i.peek_addr ram_bits) in
+  (* The data port reads and writes at one address, so that each lane is a
+     two-port block RAM (instructions on the other port). *)
+  let data_addr =
+    mux2
+      running
+      (word cpu.dmem_addr)
+      (mux2 i.load_we (sel_bottom i.load_addr ram_bits) (sel_bottom i.peek_addr ram_bits))
+  in
+  (* Each lane is banks of at most [bank_words] (one bank selected by the top
+     address bits, registered with the read): Vivado would otherwise cascade
+     block RAMs for depth, and got that wrong. *)
+  let banks = (ram_words + bank_words - 1) / bank_words in
+  let bank_bits = Int.ceil_log2 (Int.min ram_words bank_words) in
+  let spec = Reg_spec.create ~clock:i.clock () in
+  let split a =
+    if banks = 1 then gnd, a else drop_bottom a bank_bits, sel_bottom a bank_bits
+  in
+  let imem_bank, imem_index = split (word cpu.imem_addr) in
+  let data_bank, data_index = split data_addr in
   let lanes =
     List.init 4 ~f:(fun n ->
-      Ram.create
-        ~name:(Printf.sprintf "ram%d" n)
-        ~collision_mode:Read_before_write
-        ~size:ram_words
-        ~write_ports:
-          [| { write_clock = i.clock
-             ; write_address = ram_waddr
-             ; write_enable = ram_we &: ram_wstrb.:(n)
-             ; write_data = ram_wdata.:[(8 * n) + 7, 8 * n]
-             }
-          |]
-        ~read_ports:
-          [| { read_clock = i.clock; read_address = word cpu.imem_addr; read_enable = vdd }
-           ; { read_clock = i.clock; read_address = data_raddr; read_enable = vdd }
-          |]
-        ())
+      let bank b =
+        let selected s = if banks = 1 then vdd else s ==:. b in
+        Ram.create
+          ~name:(Printf.sprintf "ram%d_%d" n b)
+            (* Vivado would otherwise put some lanes in LUTs, which overflows *)
+          ~attributes:[ Rtl_attribute.Vivado.Ram_style.block ]
+          ~collision_mode:Read_before_write
+          ~size:(Int.min ram_words bank_words)
+          ~write_ports:
+            [| { write_clock = i.clock
+               ; write_address = data_index
+               ; write_enable = ram_we &: ram_wstrb.:(n) &: selected data_bank
+               ; write_data = ram_wdata.:[(8 * n) + 7, 8 * n]
+               }
+            |]
+          ~read_ports:
+            [| { read_clock = i.clock; read_address = imem_index; read_enable = vdd }
+             ; { read_clock = i.clock; read_address = data_index; read_enable = vdd }
+            |]
+          ()
+      in
+      let all = List.init banks ~f:bank in
+      let pick port sel =
+        if banks = 1
+        then (List.hd_exn all).(port)
+        else mux (reg spec sel) (List.map all ~f:(fun r -> r.(port)))
+      in
+      [| pick 0 imem_bank; pick 1 data_bank |])
   in
   let read port = concat_lsb (List.map lanes ~f:(fun l -> l.(port))) in
   let outside = ~:(in_ram cpu.dmem_addr) in
@@ -111,7 +149,6 @@ let create ~ram_words ~devices (i : _ I.t) : _ O.t * _ =
     }
   in
   let (response : _ Response.t) = devices bus in
-  let spec = Reg_spec.create ~clock:i.clock () in
   let device_read = reg spec ~enable:~:(response.stall) (cpu.dmem_re &: outside) in
   imem_q <== read 0;
   dmem_q <== mux2 device_read response.rdata (read 1);
