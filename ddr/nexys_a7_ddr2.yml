@@ -1,0 +1,30 @@
+# LiteDRAM standalone core for the Nexys A7-100T's DDR2 (MT47H64M16HR-25E,
+# 16 bits, 128 MiB). No CPU: initialisation and read leveling are driven
+# over the wb_ctrl bus.
+{
+    "cpu":        "None",
+    "speedgrade": -1,
+    "memtype":    "DDR2",
+
+    "sdram_module":    "MT47H64M16",
+    "sdram_module_nb": 2,
+    "sdram_rank_nb":   1,
+    "sdram_phy":       "A7DDRPHY",
+
+    "rtt_nom": "60ohm",
+    "rtt_wr":  "60ohm",
+    "ron":     "34ohm",
+
+    "input_clk_freq":   100e6,
+    "sys_clk_freq":     75e6,
+    "iodelay_clk_freq": 200e6,
+
+    "cmd_latency":      0,
+    "cmd_buffer_depth": 16,
+
+    "user_ports": {
+        "zinc": {
+            "type": "native",
+        },
+    },
+}

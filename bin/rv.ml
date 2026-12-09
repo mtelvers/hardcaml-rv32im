@@ -1,10 +1,15 @@
 (* rv: run a RISC-V program on the Nexys A7.
 
-     rv run PROG.elf     load it, start it, and be its terminal: its output
-                         on stdout, our stdin as its input; exit with its
-                         status (0 for 0x5555, else the code in the upper
-                         half of what it wrote to the test device)
+     rv run PROG.elf [FILE@ADDRESS]... [-- ARG...]
+         load it (and each FILE at its ADDRESS, e.g. a WAD), start it, and
+         be its terminal: its output on stdout, our stdin as its input;
+         exit with its status (0 for 0x5555, else the code in the upper half
+         of what it wrote to the test device). ARGs are written at
+         0x86FFF000 as "ARGS" and NUL-terminated words, ending with an empty
+         one (see doom/platform.c).
      rv ping
+
+   A board with DDR2 has it initialised first, if it isn't already.
 
    The board's UART is reached through a command that copies stdin to the
    serial port and the serial port to stdout: RV_SERIAL, by default
@@ -122,14 +127,40 @@ let terminal serial =
   loop ()
 ;;
 
-let run path =
+let args_address = 0x86FF_F000
+
+let run path ~files ~args =
   let elf = Elf.read path in
+  let files =
+    List.map files ~f:(fun spec ->
+      match String.rsplit2 spec ~on:'@' with
+      | Some (file, address) ->
+        Stdio.In_channel.read_all file, Int.of_string address
+      | None -> failwith (spec ^ ": expected FILE@ADDRESS"))
+  in
   with_board (fun serial ->
     let link = serial.link in
     connect link;
     link.send Protocol.stop;
+    let board = Protocol.status link in
+    if board.has_dram && not board.dram_ready
+    then (
+      Stdio.eprintf "[rv] initialising the DDR2\n%!";
+      Ddr_init.run
+        ~verbose:false
+        ~sleep_ms:(fun n -> Unix.sleepf (Float.of_int n /. 1000.))
+        link);
     let t0 = Unix.gettimeofday () in
     Protocol.load_elf link elf;
+    List.iter files ~f:(fun (data, address) ->
+      Stdio.eprintf "[rv] loading %d bytes at %#x\n%!" (String.length data) address;
+      Protocol.write link ~address data);
+    if not (List.is_empty args)
+    then
+      Protocol.write
+        link
+        ~address:args_address
+        ("ARGS" ^ String.concat (List.map args ~f:(fun a -> a ^ "\000")) ^ "\000");
     if not (Protocol.ping link) then failwith "the board didn't answer after loading";
     let t1 = Unix.gettimeofday () in
     link.send Protocol.go;
@@ -157,8 +188,14 @@ let () =
     with_board (fun serial ->
       connect serial.link;
       Stdio.print_endline "RV32")
-  | [ "run"; path ] -> Stdlib.exit (run path)
+  | "run" :: path :: rest ->
+    let files, args =
+      match List.split_while rest ~f:(fun a -> not (String.equal a "--")) with
+      | files, [] -> files, []
+      | files, _ :: args -> files, args
+    in
+    Stdlib.exit (run path ~files ~args)
   | _ ->
-    Stdio.eprintf "usage: rv run PROG.elf | rv ping\n";
+    Stdio.eprintf "usage: rv run PROG.elf [FILE@ADDRESS]... [-- ARG...] | rv ping\n";
     Stdlib.exit 2
 ;;

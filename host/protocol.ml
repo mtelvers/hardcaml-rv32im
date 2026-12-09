@@ -33,6 +33,12 @@ let packet c ~address ~data =
   String.of_char c ^ be32 (address land 0xFFFF_FFFF) ^ be32 (data land 0xFFFF_FFFF)
 ;;
 
+(* Send a packet and take its [bytes]-byte reply. *)
+let query link packet ~bytes =
+  link.send packet;
+  link.receive bytes
+;;
+
 let ping link =
   link.send (packet 'P' ~address:0 ~data:0);
   match link.receive 4 with
@@ -72,7 +78,9 @@ let read link ~address ~words =
 ;;
 
 type status =
-  { running : bool
+  { has_dram : bool (* memory is DDR2, behind a cache *)
+  ; dram_ready : bool (* ... and initialised (Ddr_init) *)
+  ; running : bool
   ; halted : bool
   ; illegal : bool
   ; exited : bool
@@ -88,7 +96,9 @@ let status link =
   link.send (packet 'S' ~address:0 ~data:0);
   let r = link.receive 24 in
   let flags = Char.to_int r.[0] in
-  { running = flags land 1 <> 0
+  { has_dram = flags land 128 <> 0
+  ; dram_ready = flags land 64 <> 0
+  ; running = flags land 1 <> 0
   ; halted = flags land 2 <> 0
   ; illegal = flags land 4 <> 0
   ; exited = flags land 8 <> 0
