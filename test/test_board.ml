@@ -11,16 +11,45 @@ module Sim = Cyclesim.With_interface (Board.I) (Board.With_pixel)
 let clocks_per_bit = 4
 
 (* A [Protocol.link] that bit-bangs the simulated UART. *)
+let ps2_waveform = ref (Queue.create ())
+
+(* A keyboard sending these bytes: each frame's bits held for 40 cycles,
+   the clock low for the second half (the host samples as it falls). *)
+let type_ps2 bytes =
+  List.iter bytes ~f:(fun b ->
+    let ones = Int.popcount b in
+    let frame =
+      [ false ]
+      @ List.init 8 ~f:(fun n -> (b lsr n) land 1 = 1)
+      @ [ ones % 2 = 0; true ]
+    in
+    List.iter frame ~f:(fun d ->
+      for _ = 1 to 20 do Queue.enqueue !ps2_waveform (true, d) done;
+      for _ = 1 to 20 do Queue.enqueue !ps2_waveform (false, d) done);
+    for _ = 1 to 200 do Queue.enqueue !ps2_waveform (true, true) done)
+;;
+
 let simulated_board () =
   let sim = Sim.create (Board.With_pixel.create ~clocks_per_bit) in
   let i = Cyclesim.inputs sim
   and o = (Cyclesim.outputs sim).board in
   i.cpu_resetn := Bits.vdd;
   i.uart_rx := Bits.vdd;
+  i.ps2_clk := Bits.vdd;
+  i.ps2_data := Bits.vdd;
+  (* PS/2 lines to drive, a (clock, data) per cycle; idle when empty. *)
+  ps2_waveform := Queue.create ();
   let received = Queue.create () in
   let rx_count = ref 0
   and rx_byte = ref 0 in
   let cycle () =
+    (match Queue.dequeue !ps2_waveform with
+     | Some (c, d) ->
+       i.ps2_clk := Bits.of_bool c;
+       i.ps2_data := Bits.of_bool d
+     | None ->
+       i.ps2_clk := Bits.vdd;
+       i.ps2_data := Bits.vdd);
     Cyclesim.cycle sim;
     let line = Bits.to_int !(o.uart_tx) in
     if !rx_count = 0
@@ -161,5 +190,22 @@ let%expect_test "video: draw over the UART-loaded program, read the VGA outputs"
     (true 0x5555 921781 false)
     pixels 256000, lines 447, hsync 192 cycles
     wrong pixels: 0
+    |}]
+;;
+
+let%expect_test "keyboard: scan codes from PS/2 to the program" =
+  let link, _ = simulated_board () in
+  (* A pressed and released, right arrow (extended) pressed and released,
+     then a frame with bad parity (dropped), then Esc. *)
+  type_ps2 [ 0x1C; 0xF0; 0x1C; 0xE0; 0x74; 0xE0; 0xF0; 0x74 ];
+  List.iter [ false; true; false; false; false; false; false; false; false; true; true ]
+    ~f:(fun d ->
+      for _ = 1 to 20 do Queue.enqueue !ps2_waveform (true, d) done;
+      for _ = 1 to 20 do Queue.enqueue !ps2_waveform (false, d) done);
+  type_ps2 [ 0x76; 0xF0; 0x76 ];
+  run_program link "board_keys";
+  [%expect {|
+    "press keys; Esc to finish\n1c\nf0 1c\ne0 74\ne0 f0 74\n76\nf0 76\n"
+    (true 0x5555 457 false)
     |}]
 ;;

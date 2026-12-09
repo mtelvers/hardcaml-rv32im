@@ -30,7 +30,11 @@
    - the test device at 0x100000: writing it stops the program;
    - a 64-bit timer at 0x0200BFF8 (CLINT's mtime), counting at 10 MHz;
    - video at 0x40000000: a 320x200 framebuffer, palette and frame count
-     (see Video).
+     (see Video);
+   - the keyboard at 0x40030000: reading it takes the next byte the
+     keyboard sent (PS/2 scan code set 2: a key's code when pressed, 0xF0
+     then its code when released, 0xE0 before extended keys) as 0x100 |
+     byte, or 0 if there's none. Up to 64 are kept.
 
    LEDs: 0 running, 1 halted, 2 illegal instruction, 3 exited. The 7-segment
    display shows the instructions executed, in hex. *)
@@ -44,6 +48,8 @@ module I = struct
     { clock : 'a [@rtlname "CLK100MHZ"]
     ; cpu_resetn : 'a [@rtlname "CPU_RESETN"]
     ; uart_rx : 'a [@rtlname "UART_TXD_IN"] (* named from the host's side *)
+    ; ps2_clk : 'a [@rtlname "PS2_CLK"]
+    ; ps2_data : 'a [@rtlname "PS2_DATA"]
     }
   [@@deriving hardcaml]
 end
@@ -89,6 +95,7 @@ let uart_base = 0x1000_0000
 let test_base = 0x0010_0000
 let mtime_base = 0x0200_BFF8
 let video_base = 0x4000_0000
+let keyboard_base = 0x4003_0000
 let escape = 0xFE
 let response_bytes = 24
 
@@ -161,6 +168,9 @@ let create_with_pixel
   let ram_word a = srl (a -: of_int ~width:32 System.ram_base) 2 in
   let video_write = Video.Write.Of_signal.wires () in
   let video = Video.create ~clock:i.clock ~clear:reset video_write in
+  let keyboard = Ps2.create spec ~ps2_clk:i.ps2_clk ~ps2_data:i.ps2_data in
+  let key_pop = wire 1 in
+  let keys = fifo ~capacity:64 ~wr:keyboard.valid ~d:keyboard.data ~rd:key_pop in
   let device_exit = wire 1
   and device_exit_value = wire 32 in
   let system, _bus =
@@ -181,6 +191,7 @@ let create_with_pixel
         prog_out_data <== sel_bottom bus.wdata 8;
         prog_in_pop <== (bus.re &: uart_data &: ~:(prog_in.empty));
         device_exit <== (bus.we &: at test_base);
+        key_pop <== (bus.re &: at keyboard_base &: ~:(keys.empty));
         Video.Write.Of_signal.assign
           video_write
           { we = bus.we &: (sel_top bus.addr 4 ==:. video_base lsr 28)
@@ -198,6 +209,7 @@ let create_with_pixel
         let line_status = Signal.reg dspec (sll (uresize line_status 32) 8) in
         let mtime_v = Signal.reg dspec mtime.value in
         let frame = Signal.reg dspec video.frame in
+        let key = Signal.reg dspec (uresize (~:(keys.empty) @: keys.q) 32) in
         let rdata =
           mux2
             (word ==:. uart_base / 4)
@@ -214,7 +226,7 @@ let create_with_pixel
                      (mux2
                         (word ==:. (video_base + Video.frame_offset) / 4)
                         frame
-                        (zero 32)))))
+                        (mux2 (word ==:. keyboard_base / 4) key (zero 32))))))
         in
         { System.Response.rdata
         ; stall = bus.write_request &: uart_data &: prog_out.full
