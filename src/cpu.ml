@@ -1,15 +1,23 @@
 (* An RV32IM core: the base integer instructions and multiply/divide.
 
-   A multi-cycle design, to start: each instruction is decoded (its
-   registers read) in one cycle and executed in the next, which also fetches
-   the next instruction, so most instructions take 2 cycles and loads 3.
-   Multiplication takes the DSPs two cycles; division is a 32-step
-   shift-and-subtract divider.
+   A four-stage pipeline:
+   - F  fetch: request the next instruction (at pc + 4; branches aren't
+        predicted);
+   - D  decode: the instruction arrives, and its registers are read (with
+        the result M is writing this cycle bypassed in);
+   - X  execute: the ALU, branches and jumps, load and store requests;
+   - M  memory: load data arrives; the result is written back.
+   M's result is forwarded to X, so nothing waits for a register, loads
+   included. A taken branch or jump costs a cycle: X redirects the fetch
+   it is issuing that cycle, and the instruction in D is dropped.
+   Multiplication stays two cycles in X (the product registered out of the
+   DSPs), division 34 (a 32-step shift-and-subtract divider); meanwhile D
+   asks for its instruction again rather than keep it.
 
-   Memory is behind a request interface, as in the ZINC core: a read issued
-   in one cycle answers the next, and while [stall] is high every register
-   holds and the same requests go out again. Instruction and data reads are
-   separate ports; the byte address space is the system's (see System).
+   Memory is behind a request interface: a read issued in one cycle answers
+   the next, and while [stall] is high every register holds and the same
+   requests go out again. Instruction and data reads are separate ports; the
+   byte address space is the system's (see System).
 
    Anything else (CSR instructions, ECALL, EBREAK, an illegal instruction)
    stops the core with [halted] and [illegal] set and [pc] showing where. *)
@@ -47,25 +55,16 @@ module O = struct
     ; running : 'a
     ; halted : 'a
     ; illegal : 'a (* halted on an instruction it doesn't implement *)
-    ; at_instruction : 'a (* high once per instruction, as it starts *)
-    ; pc : 'a [@bits 32]
-    ; instruction : 'a [@bits 32] (* in [Execute] *)
+    ; at_instruction : 'a
+      (* high once per instruction, in the cycle it leaves X: the registers
+         (with [pending_*] applied) are as they were before it *)
+    ; pc : 'a [@bits 32] (* X's *)
+    ; instruction : 'a [@bits 32] (* X's *)
+    ; pending_we : 'a (* M's register write, landing at the end of this cycle *)
+    ; pending_rd : 'a [@bits 5]
+    ; pending_value : 'a [@bits 32]
     }
   [@@deriving hardcaml]
-end
-
-module State = struct
-  type t =
-    | Idle
-    | Fetch
-    | Decode
-    | Execute
-    | Load
-    | Multiply
-    | Divide
-    | Divide_done
-    | Halted
-  [@@deriving compare, enumerate, sexp_of]
 end
 
 (* RV32 opcodes (instruction bits 6..0). *)
@@ -79,24 +78,37 @@ module Op = struct
   let store = 0b0100011
   let op_imm = 0b0010011
   let op = 0b0110011
-  let misc_mem = 0b0001111 (* FENCE *)
+  let misc_mem = 0b0001111 (* FENCE, FENCE.I *)
+end
+
+(* Multiply/divide in X. *)
+module Mstate = struct
+  let first = 0 (* the instruction has just arrived *)
+  let product = 1 (* the product is ready *)
+  let dividing = 2
+  let quotient = 3 (* the division is done *)
 end
 
 let create (i : _ I.t) : _ O.t =
   let open Always in
   let spec = Reg_spec.create ~clock:i.clock ~clear:i.clear () in
   let enable = ~:(i.stall) in
-  let sm = State_machine.create ~enable (module State) spec in
   let reg width = Variable.reg ~enable spec ~width in
-  let pc = reg 32 in
-  let ir = reg 32 in
-  let rs1v = reg 32 in
-  let rs2v = reg 32 in
+  let running = reg 1 in
+  let halted = reg 1 in
   let illegal = reg 1 in
-  (* Loads: the byte offset and kind, waiting for the data. *)
-  let load_ofs = reg 2 in
-  let load_funct3 = reg 3 in
-  (* M extension: the product, and the divider's state. *)
+  (* F: where the next fetch is from. *)
+  let pc_f = reg 32 in
+  (* D: the instruction at [pc_d] is arriving on [imem_q]. *)
+  let d_valid = reg 1 in
+  let pc_d = reg 32 in
+  (* X. *)
+  let x_valid = reg 1 in
+  let pc_x = reg 32 in
+  let ir_x = reg 32 in
+  let rs1v_x = reg 32 in
+  let rs2v_x = reg 32 in
+  let mstate = reg 2 in
   let product = reg 64 in
   let div_n = reg 32
   and div_d = reg 32
@@ -106,26 +118,34 @@ let create (i : _ I.t) : _ O.t =
   let div_neg_q = reg 1
   and div_neg_r = reg 1
   and div_rem = reg 1 in
-  (* Ports, driven below. *)
-  let wire width = Variable.wire ~default:(zero width) in
-  let imem_re = wire 1 in
-  let imem_addr = wire 32 in
-  let dmem_re = wire 1 in
-  let dmem_we = wire 1 in
-  let dmem_addr = wire 32 in
-  let dmem_wdata = wire 32 in
-  let dmem_wstrb = wire 4 in
-  let rd_we = wire 1 in
-  let rd_value = wire 32 in
-  (* The register file: two read ports (asynchronous, so distributed RAM),
-     one write port. x0 is never written. *)
-  let fields ir =
-    let rs1 = ir.:[19, 15]
-    and rs2 = ir.:[24, 20]
-    and rd = ir.:[11, 7] in
-    rs1, rs2, rd
+  (* M. *)
+  let m_valid = reg 1 in
+  let m_we = reg 1 in
+  let m_rd = reg 5 in
+  let m_value = reg 32 in
+  let m_load = reg 1 in
+  let m_load_ofs = reg 2 in
+  let m_load_funct3 = reg 3 in
+  (* M's result: a load's data, aligned, or what X computed. *)
+  let m_result =
+    let q = i.dmem_q in
+    let bytes = split_lsb ~part_width:8 q in
+    let halves = split_lsb ~part_width:16 q in
+    let byte = mux m_load_ofs.value bytes in
+    let half = mux (msb m_load_ofs.value) halves in
+    let loaded =
+      mux
+        m_load_funct3.value
+        [ sresize byte 32; sresize half 32; q; q; uresize byte 32; uresize half 32 ]
+    in
+    mux2 m_load.value loaded m_value.value
   in
-  let _, _, rd = fields ir.value in
+  let m_writes = running.value &: m_valid.value &: m_we.value &: (m_rd.value <>:. 0) in
+  let from_m r v = mux2 (m_writes &: (m_rd.value ==: r)) m_result v in
+  (* The register file: two asynchronous read ports (distributed RAM), read
+     in D at the arriving instruction's fields; one write port, from M. *)
+  let rs1_of x = x.:[19, 15]
+  and rs2_of x = x.:[24, 20] in
   let regs =
     multiport_memory
       32
@@ -136,17 +156,18 @@ let create (i : _ I.t) : _ O.t =
       ~attributes:[ Rtl_attribute.Vivado.Ram_style.distributed ]
       ~write_ports:
         [| { write_clock = i.clock
-           ; write_address = rd
-           ; write_enable = rd_we.value &: (rd <>:. 0) &: enable
-           ; write_data = rd_value.value
+           ; write_address = m_rd.value
+           ; write_enable = m_writes &: enable
+           ; write_data = m_result
            }
         |]
-      ~read_addresses:
-        (let rs1, rs2, _ = fields i.imem_q in
-         [| rs1; rs2 |])
+      ~read_addresses:[| rs1_of i.imem_q; rs2_of i.imem_q |]
   in
-  (* Decoding [ir]. *)
-  let x = ir.value in
+  let d_rs1 = from_m (rs1_of i.imem_q) regs.(0)
+  and d_rs2 = from_m (rs2_of i.imem_q) regs.(1) in
+  (* X: decoding. *)
+  let x = ir_x.value in
+  let pc = pc_x.value in
   let opcode = x.:[6, 0] in
   let funct3 = x.:[14, 12] in
   let funct7 = x.:[31, 25] in
@@ -155,11 +176,38 @@ let create (i : _ I.t) : _ O.t =
   let imm_b = sresize (x.:[31, 31] @: x.:[7, 7] @: x.:[30, 25] @: x.:[11, 8] @: gnd) 32 in
   let imm_u = x.:[31, 12] @: zero 12 in
   let imm_j = sresize (x.:[31, 31] @: x.:[19, 12] @: x.:[20, 20] @: x.:[30, 21] @: gnd) 32 in
-  let a = rs1v.value
-  and b = rs2v.value in
+  let a = from_m (rs1_of x) rs1v_x.value
+  and b = from_m (rs2_of x) rs2v_x.value in
   let is op = opcode ==:. op in
-  let next_pc = pc.value +:. 4 in
-  (* ALU: register-register (OP) or register-immediate (OP-IMM). *)
+  let is_lui = is Op.lui
+  and is_auipc = is Op.auipc
+  and is_jal = is Op.jal
+  and is_jalr = is Op.jalr
+  and is_branch = is Op.branch &: (funct3 <>:. 2) &: (funct3 <>:. 3)
+  and is_load = is Op.load
+  and is_store = is Op.store
+  and is_op_imm = is Op.op_imm
+  and is_alu_op = is Op.op &: ((funct7 ==:. 0) |: (funct7 ==:. 0x20))
+  and is_mop = is Op.op &: (funct7 ==:. 1)
+  and is_fence = is Op.misc_mem in
+  let known =
+    List.reduce_exn
+      ~f:( |: )
+      [ is_lui
+      ; is_auipc
+      ; is_jal
+      ; is_jalr
+      ; is_branch
+      ; is_load
+      ; is_store
+      ; is_op_imm
+      ; is_alu_op
+      ; is_mop
+      ; is_fence
+      ]
+  in
+  let bad = x_valid.value &: ~:known in
+  let next_pc = pc +:. 4 in
   let alu ~rhs ~sub_or_sra =
     let shamt = sel_bottom rhs 5 in
     mux
@@ -174,168 +222,186 @@ let create (i : _ I.t) : _ O.t =
       ; (* AND *) a &: rhs
       ]
   in
-  let taken =
-    mux
-      funct3
-      [ a ==: b; a <>: b; gnd; gnd; a <+ b; a >=+ b; a <: b; a >=: b ]
+  let taken = mux funct3 [ a ==: b; a <>: b; gnd; gnd; a <+ b; a >=+ b; a <: b; a >=: b ] in
+  (* Multiply/divide: done this cycle? *)
+  let m_done = (mstate.value ==:. Mstate.product) |: (mstate.value ==:. Mstate.quotient) in
+  let complete = ~:is_mop |: m_done in
+  let hold = x_valid.value &: is_mop &: ~:m_done in
+  let leaves = running.value &: x_valid.value &: complete &: ~:bad in
+  (* Results. *)
+  let negate_if c v = mux2 c (zero 32 -: v) v in
+  let quotient =
+    (* Division by zero: quotient all ones, remainder the dividend, which
+       the magnitudes already give (with the signs). *)
+    mux2 (div_d.value ==:. 0) (ones 32) (negate_if div_neg_q.value div_q.value)
   in
-  (* Go on to the next instruction at [target]: fetch it now. *)
-  let go target =
-    [ pc <-- target; imem_re <-- vdd; imem_addr <-- target; sm.set_next Decode ]
+  let remainder = negate_if div_neg_r.value div_r.value in
+  let p = product.value in
+  let m_op_result =
+    mux2
+      (mstate.value ==:. Mstate.product)
+      (mux2 (funct3 ==:. 0) (sel_bottom p 32) p.:[63, 32])
+      (mux2 div_rem.value remainder quotient)
   in
-  let write_rd v = [ rd_we <-- vdd; rd_value <-- v ] in
-  let stop ~bad = [ illegal <--. Bool.to_int bad; sm.set_next Halted ] in
+  let x_value =
+    priority_select_with_default
+      ~default:(alu ~rhs:b ~sub_or_sra:x.:[30, 30])
+      [ { With_valid.valid = is_lui; value = imm_u }
+      ; { valid = is_auipc; value = pc +: imm_u }
+      ; { valid = is_jal |: is_jalr; value = next_pc }
+      ; { valid = is_op_imm
+        ; value = alu ~rhs:imm_i ~sub_or_sra:(x.:[30, 30] &: (funct3 ==:. 5))
+          (* SRAI has bit 30 set; SUB doesn't exist for immediates *)
+        }
+      ; { valid = is_mop; value = m_op_result }
+      ]
+  in
+  let x_we = is_lui |: is_auipc |: is_jal |: is_jalr |: is_load |: is_op_imm |: is_alu_op |: is_mop in
+  (* Redirection: jumps, taken branches, and FENCE (FENCE.I: whatever is
+     in D may predate a store). *)
+  let redirect = leaves &: (is_jal |: is_jalr |: (is_branch &: taken) |: is_fence) in
+  let target =
+    priority_select_with_default
+      ~default:next_pc
+      [ { With_valid.valid = is_jal; value = pc +: imm_j }
+      ; { valid = is_jalr; value = (a +: imm_i) &: of_int ~width:32 (lnot 1) }
+      ; { valid = is_branch; value = pc +: imm_b }
+      ]
+  in
+  (* Loads and stores. *)
   let load_addr = a +: imm_i in
   let store_addr = a +: imm_s in
-  let is_m = funct7 ==:. 1 in
+  let store_ofs = sel_bottom store_addr 2 in
+  let dmem_re = leaves &: is_load in
+  let dmem_we = leaves &: is_store in
+  let dmem_addr = mux2 is_store store_addr load_addr in
+  let dmem_wdata =
+    (* The value in its lanes: sb repeats the byte, sh the half, and the
+       strobes pick. *)
+    mux funct3 [ repeat (sel_bottom b 8) 4; repeat (sel_bottom b 16) 2; b ]
+  in
+  let dmem_wstrb =
+    mux
+      funct3
+      [ log_shift sll (of_int ~width:4 0b0001) store_ofs
+      ; log_shift sll (of_int ~width:4 0b0011) store_ofs
+      ; of_int ~width:4 0b1111
+      ]
+  in
+  (* F: what to fetch. *)
+  let fetch_addr = mux2 redirect target (mux2 hold pc_d.value pc_f.value) in
+  let start = i.start &: ~:(running.value) in
   compile
-    [ sm.switch
-        [ ( Idle
-          , [ when_ i.start [ pc <--. reset_pc; illegal <--. 0; sm.set_next Fetch ] ] )
-        ; Fetch, [ imem_re <-- vdd; imem_addr <-- pc.value; sm.set_next Decode ]
-        ; (* The instruction arrives; its registers are read from it. *)
-          ( Decode
-          , [ ir <-- i.imem_q
-            ; rs1v <-- regs.(0)
-            ; rs2v <-- regs.(1)
-            ; sm.set_next Execute
-            ] )
-        ; ( Execute
-          , [ if_ (is Op.lui) (write_rd imm_u @ go next_pc)
-              @@ elif (is Op.auipc) (write_rd (pc.value +: imm_u) @ go next_pc)
-              @@ elif (is Op.jal) (write_rd next_pc @ go (pc.value +: imm_j))
-              @@ elif
-                   (is Op.jalr)
-                   (write_rd next_pc @ go ((a +: imm_i) &: of_int ~width:32 (lnot 1)))
-              @@ elif
-                   (is Op.branch)
-                   [ if_
-                       ((funct3 ==:. 2) |: (funct3 ==:. 3))
-                       (stop ~bad:true)
-                       [ if_ taken (go (pc.value +: imm_b)) (go next_pc) ]
-                   ]
-              @@ elif
-                   (is Op.load)
-                   [ dmem_re <-- vdd
-                   ; dmem_addr <-- load_addr
-                   ; load_ofs <-- sel_bottom load_addr 2
-                   ; load_funct3 <-- funct3
-                   ; sm.set_next Load
-                   ]
-              @@ elif
-                   (is Op.store)
-                   (let ofs = sel_bottom store_addr 2 in
-                    [ dmem_we <-- vdd
-                    ; dmem_addr <-- store_addr
-                    ; (* The value in its lanes: sb repeats the byte, sh the
-                         half, and the strobes pick. *)
-                      dmem_wdata
-                      <-- mux
-                            funct3
-                            [ repeat (sel_bottom b 8) 4
-                            ; repeat (sel_bottom b 16) 2
-                            ; b
-                            ]
-                    ; dmem_wstrb
-                      <-- mux
-                            funct3
-                            [ log_shift sll (of_int ~width:4 0b0001) ofs
-                            ; log_shift sll (of_int ~width:4 0b0011) ofs
-                            ; of_int ~width:4 0b1111
-                            ]
+    [ if_
+        start
+        [ running <--. 1
+        ; halted <--. 0
+        ; illegal <--. 0
+        ; pc_f <--. reset_pc
+        ; d_valid <--. 0
+        ; x_valid <--. 0
+        ; m_valid <--. 0
+        ; mstate <--. Mstate.first
+        ]
+        [ when_
+            running.value
+            [ (* M takes what leaves X. *)
+              m_valid <-- leaves
+            ; m_we <-- x_we
+            ; m_rd <-- x.:[11, 7]
+            ; m_value <-- x_value
+            ; m_load <-- is_load
+            ; m_load_ofs <-- sel_bottom load_addr 2
+            ; m_load_funct3 <-- funct3
+            ; (* Multiply/divide. *)
+              when_
+                (x_valid.value &: is_mop)
+                [ switch
+                    mstate.value
+                    [ ( of_int ~width:2 Mstate.first
+                      , [ if_
+                            (funct3 <:. 4)
+                            (* MUL, MULH, MULHSU, MULHU: a 33x33 signed
+                               product covers every signedness. *)
+                            (let ext signed v = mux2 signed (msb v) gnd @: v in
+                             let sa = ext (funct3 <>:. 3) a
+                             and sb = ext (funct3 ==:. 1) b in
+                             [ product <-- sel_bottom (sa *+ sb) 64
+                             ; mstate <--. Mstate.product
+                             ])
+                            (* DIV, DIVU, REM, REMU, on magnitudes. *)
+                            (let signed = ~:(lsb funct3) in
+                             let neg_a = signed &: msb a
+                             and neg_b = signed &: msb b in
+                             let abs v n = mux2 n (zero 32 -: v) v in
+                             [ div_n <-- abs a neg_a
+                             ; div_d <-- abs b neg_b
+                             ; div_q <--. 0
+                             ; div_r <--. 0
+                             ; div_count <--. 32
+                             ; div_neg_q <-- (neg_a ^: neg_b)
+                             ; div_neg_r <-- neg_a
+                             ; div_rem <-- funct3.:[1, 1]
+                             ; mstate <--. Mstate.dividing
+                             ])
+                        ] )
+                    ; ( of_int ~width:2 Mstate.dividing
+                      , let partial = sel_bottom div_r.value 31 @: msb div_n.value in
+                        let fits = partial >=: div_d.value in
+                        [ div_r <-- mux2 fits (partial -: div_d.value) partial
+                        ; div_q <-- sel_bottom div_q.value 31 @: fits
+                        ; div_n <-- sll div_n.value 1
+                        ; div_count <-- div_count.value -:. 1
+                        ; when_ (div_count.value ==:. 1) [ mstate <--. Mstate.quotient ]
+                        ] )
+                    ; of_int ~width:2 Mstate.product, [ mstate <--. Mstate.first ]
+                    ; of_int ~width:2 Mstate.quotient, [ mstate <--. Mstate.first ]
                     ]
-                    @ go next_pc)
-              @@ elif
-                   (is Op.op_imm)
-                   (* SRAI has bit 30 set; SUB doesn't exist for immediates. *)
-                   (write_rd (alu ~rhs:imm_i ~sub_or_sra:(x.:[30, 30] &: (funct3 ==:. 5)))
-                    @ go next_pc)
-              @@ elif
-                   (is Op.op &: is_m)
-                   [ if_
-                       (funct3 <:. 4)
-                       (* MUL, MULH, MULHSU, MULHU: a 33x33 signed product
-                          covers every signedness. *)
-                       (let ext signed v = mux2 signed (msb v) gnd @: v in
-                        let sa = ext (funct3 <>:. 3) a
-                        and sb = ext (funct3 ==:. 1) b in
-                        [ product <-- sel_bottom (sa *+ sb) 64; sm.set_next Multiply ])
-                       (* DIV, DIVU, REM, REMU, on magnitudes. *)
-                       (let signed = ~:(lsb funct3) in
-                        let neg_a = signed &: msb a
-                        and neg_b = signed &: msb b in
-                        let abs v n = mux2 n (zero 32 -: v) v in
-                        [ div_n <-- abs a neg_a
-                        ; div_d <-- abs b neg_b
-                        ; div_q <--. 0
-                        ; div_r <--. 0
-                        ; div_count <--. 32
-                        ; div_neg_q <-- (neg_a ^: neg_b)
-                        ; div_neg_r <-- neg_a
-                        ; div_rem <-- funct3.:[1, 1]
-                        ; sm.set_next Divide
-                        ])
-                   ]
-              @@ elif
-                   (is Op.op &: ((funct7 ==:. 0) |: (funct7 ==:. 0x20)))
-                   (write_rd (alu ~rhs:b ~sub_or_sra:x.:[30, 30]) @ go next_pc)
-              @@ elif (is Op.misc_mem) (go next_pc)
-              @@ (* ECALL, EBREAK, CSRs and anything else. *)
-              stop ~bad:true
-            ] )
-        ; ( Load
-          , let bytes = split_lsb ~part_width:8 i.dmem_q in
-            let halves = split_lsb ~part_width:16 i.dmem_q in
-            let byte = mux load_ofs.value bytes in
-            let half = mux (msb load_ofs.value) halves in
-            let value =
-              mux
-                load_funct3.value
-                [ sresize byte 32
-                ; sresize half 32
-                ; i.dmem_q
-                ; i.dmem_q
-                ; uresize byte 32
-                ; uresize half 32
                 ]
-            in
-            write_rd value @ go next_pc )
-        ; ( Multiply
-          , let p = product.value in
-            write_rd (mux2 (funct3 ==:. 0) (sel_bottom p 32) p.:[63, 32]) @ go next_pc )
-        ; ( Divide
-          , let partial = sel_bottom div_r.value 31 @: msb div_n.value in
-            let fits = partial >=: div_d.value in
-            [ div_r <-- mux2 fits (partial -: div_d.value) partial
-            ; div_q <-- sel_bottom div_q.value 31 @: fits
-            ; div_n <-- sll div_n.value 1
-            ; div_count <-- div_count.value -:. 1
-            ; when_ (div_count.value ==:. 1) [ sm.set_next Divide_done ]
-            ] )
-        ; ( Divide_done
-          , (* Division by zero: quotient all ones, remainder the dividend,
-               which the magnitudes already give (with the signs below). *)
-            let negate_if c v = mux2 c (zero 32 -: v) v in
-            let zero_divisor = b ==:. 0 in
-            let q = mux2 zero_divisor (ones 32) (negate_if div_neg_q.value div_q.value) in
-            let r = negate_if div_neg_r.value div_r.value in
-            write_rd (mux2 div_rem.value r q) @ go next_pc )
-        ; Halted, [ when_ i.start [ pc <--. reset_pc; illegal <--. 0; sm.set_next Fetch ] ]
+            ; if_
+                bad
+                [ halted <--. 1
+                ; illegal <--. 1
+                ; running <--. 0
+                ; d_valid <--. 0
+                ; x_valid <--. 0
+                ]
+              @@ elif
+                   redirect
+                   [ pc_f <-- target +:. 4
+                   ; d_valid <--. 1
+                   ; pc_d <-- target
+                   ; x_valid <--. 0
+                   ]
+              @@ elif hold []
+              @@ [ pc_f <-- pc_f.value +:. 4
+                 ; d_valid <--. 1
+                 ; pc_d <-- pc_f.value
+                 ; x_valid <-- d_valid.value
+                 ; pc_x <-- pc_d.value
+                 ; ir_x <-- i.imem_q
+                 ; rs1v_x <-- d_rs1
+                 ; rs2v_x <-- d_rs2
+                 ]
+            ]
         ]
     ];
-  { O.imem_re = imem_re.value
-  ; imem_addr = imem_addr.value
-  ; dmem_re = dmem_re.value
-  ; dmem_we = dmem_we.value &: enable
-  ; dmem_addr = dmem_addr.value
-  ; dmem_wdata = dmem_wdata.value
-  ; dmem_wstrb = dmem_wstrb.value
-  ; dmem_write_request = dmem_we.value
-  ; running = ~:(sm.is Idle) &: ~:(sm.is Halted)
-  ; halted = sm.is Halted
+  { O.imem_re = running.value &: ~:bad
+  ; imem_addr = fetch_addr
+  ; dmem_re
+  ; dmem_we = dmem_we &: enable
+  ; dmem_addr
+  ; dmem_wdata
+  ; dmem_wstrb
+  ; dmem_write_request = dmem_we
+  ; running = running.value
+  ; halted = halted.value
   ; illegal = illegal.value
-  ; at_instruction = sm.is Decode &: enable
-  ; pc = pc.value
-  ; instruction = ir.value
+  ; at_instruction = running.value &: x_valid.value &: complete &: enable
+  ; pc
+  ; instruction = x
+  ; pending_we = m_writes
+  ; pending_rd = m_rd.value
+  ; pending_value = m_result
   }
 ;;

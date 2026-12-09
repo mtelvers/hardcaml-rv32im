@@ -97,7 +97,13 @@ let run
   Array.iteri reference.(0).regs ~f:(fun n v ->
     Cyclesim.Memory.of_bits regs ~address:n (Bits.of_int ~width:32 v));
   let get s = Bits.to_int !s in
-  let read_reg n = Bits.to_int (Cyclesim.Memory.to_bits regs ~address:n) in
+  (* The registers as they are before the instruction leaving X: the file,
+     with the write M is making this cycle. *)
+  let read_reg n =
+    if get o.cpu.pending_we = 1 && get o.cpu.pending_rd = n
+    then get o.cpu.pending_value
+    else Bits.to_int (Cyclesim.Memory.to_bits regs ~address:n)
+  in
   i.start := Bits.vdd;
   cycle ();
   i.start := Bits.gnd;
@@ -117,6 +123,22 @@ let run
                { step; pc; what = "x" ^ Int.to_string n ^ "/" ^ reg_names.(n); expected = r.regs.(n); got = v }))
   in
   let rec loop ~cycles ~steps =
+    (* An instruction starting this cycle is checked first: it may be the
+       store that exits. *)
+    match
+      if get o.cpu.at_instruction = 1
+      then
+        if steps >= Array.length reference
+        then Error (Ran_off_end_of_trace { steps })
+        else (
+          match check steps reference.(steps) with
+          | Some failure -> Error failure
+          | None -> Ok (steps + 1))
+      else Ok steps
+    with
+    | Error failure -> cycles, failure
+    | Ok steps -> after_check ~cycles ~steps
+  and after_check ~cycles ~steps =
     if get dev.uart_valid = 1 then Buffer.add_char output (Char.of_int_exn (get dev.uart_data));
     if get dev.exit_valid = 1
     then
@@ -138,16 +160,6 @@ let run
       , Illegal { step = steps; pc = get o.cpu.pc; instruction = get o.cpu.instruction } )
     else if cycles >= max_cycles
     then cycles, Out_of_cycles { steps }
-    else if get o.cpu.at_instruction = 1
-    then
-      if steps >= Array.length reference
-      then cycles, Ran_off_end_of_trace { steps }
-      else (
-        match check steps reference.(steps) with
-        | Some failure -> cycles, failure
-        | None ->
-          cycle ();
-          loop ~cycles:(cycles + 1) ~steps:(steps + 1))
     else (
       cycle ();
       loop ~cycles:(cycles + 1) ~steps)

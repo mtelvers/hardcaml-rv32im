@@ -170,7 +170,7 @@ let%expect_test "the program's input: echo in upper case" =
   run_program link "board_echo" ~input:"hello, board\n";
   [%expect {|
     "echo> HELLO, BOARD\n"
-    (true 0x5555 271 false)
+    (true 0x5555 442 false)
     |}]
 ;;
 
@@ -232,7 +232,7 @@ let%expect_test "video: draw over the UART-loaded program, read the VGA outputs"
         Stdio.Out_channel.output_char oc (Char.of_int_exn (c land 15)))));
   [%expect {|
     "drawn\n"
-    (true 0x5555 921781 false)
+    (true 0x5555 1014505 false)
     pixels 256000, lines 447, hsync 192 cycles
     wrong pixels: 0
     |}]
@@ -270,7 +270,7 @@ let%expect_test "with DDR2 (simulated) behind the cache: load, run, read back" =
     "Hello, RISC-V!\n"
     (true 0x5555 81 false)
     "echo> THROUGH THE CACHE\n"
-    (true 0x5555 345 false)
+    (true 0x5555 546 false)
     (0x4030201 0x8070605)
     (0xddccbbaa)
     |}]
