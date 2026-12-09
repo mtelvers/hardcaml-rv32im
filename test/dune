@@ -9,4 +9,4 @@
   (deps
    (glob_files programs/out/*)))
  (preprocess
-  (pps ppx_jane ppx_expect)))
+  (pps ppx_jane ppx_expect ppx_hardcaml)))
