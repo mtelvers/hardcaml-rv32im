@@ -52,9 +52,9 @@ module O = struct
   [@@deriving hardcaml]
 end
 
-(* 2048 lines of 8 words: 64 KiB (twice over in block RAM: see Cache). The
+(* 4096 lines of 8 words: 128 KiB (twice over in block RAM: see Cache). The
    DDR2 is 32M words. *)
-let memory = System.Cached { index_bits = 11; addr_bits = 25 }
+let memory = System.Cached { index_bits = 12; addr_bits = 25 }
 
 let create (i : _ I.t) : _ O.t =
   let clocking = Clocking.mhz_75 i.clock in
