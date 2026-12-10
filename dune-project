@@ -4,7 +4,7 @@
 
 (generate_opam_files true)
 
-(license ISC)
+(license MIT)
 
 (package
  (name doom_fpga)

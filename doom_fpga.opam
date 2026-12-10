@@ -2,7 +2,7 @@
 opam-version: "2.0"
 synopsis:
   "A RISC-V (RV32IM) CPU in Hardcaml running Doom on the Nexys A7-100T"
-license: "ISC"
+license: "MIT"
 depends: [
   "dune" {>= "3.11"}
   "ocaml" {>= "5.3.0"}

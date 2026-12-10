@@ -105,6 +105,6 @@ runs programs on a board attached to another machine:
 
 ## Licences
 
-doomgeneric is GPL-2.0 (a submodule, built separately); LiteDRAM's generated
+This project is MIT-licensed ([`LICENSE`](LICENSE)). doomgeneric is GPL-2.0 (a submodule, built separately); LiteDRAM's generated
 controller BSD-2-Clause; the riscv-tests environment in
 `test/riscv-tests/env-p` BSD-3-Clause.
