@@ -218,6 +218,9 @@ let create (i : _ I.t) : _ O.t =
   let m_missed = m_live &: m_ram.value &: ~:(i.dmem_valid) in
   let m_takes_trap = m_live &: m_trap.value in
   let m_commits = m_live &: ~:(m_trap.value) &: ~:m_missed in
+  (* The same for what isn't a RAM access (devices, CSRs, MRET), without the
+     cache's answer: keeping it off those paths. *)
+  let m_commits_other = m_live &: ~:(m_trap.value) in
   (* CSRs, read and written in M. *)
   let mf = ir_m.value in
   let m_funct3 = mf.:[14, 12] in
@@ -558,7 +561,7 @@ let create (i : _ I.t) : _ O.t =
     mux2 (m_interrupt.value &: lsb mtvec.value) (mtvec_base +:. (4 * 7)) mtvec_base
   in
   let no_handler = mtvec.value ==:. 0 in
-  let m_mret_now = m_commits &: m_mret.value in
+  let m_mret_now = m_commits_other &: m_mret.value in
   (* F: what to fetch. While D's answer isn't valid, D's address again. *)
   let d_ok = d_valid.value &: i.imem_valid in
   let d_bubble = d_valid.value &: ~:(i.imem_valid) in
@@ -589,7 +592,7 @@ let create (i : _ I.t) : _ O.t =
             ; (* M: committing, with CSR writes, MRET, traps and misses. *)
               when_ m_commits [ minstret <-- minstret.value +:. 1 ]
             ; when_
-                (m_commits &: m_csr.value &: csr_writes_m)
+                (m_commits_other &: m_csr.value &: csr_writes_m)
                 [ switch
                     csr_addr
                     [ ( of_int ~width:12 0x300
@@ -755,9 +758,9 @@ let create (i : _ I.t) : _ O.t =
   ; kill = kill.value
   ; io_re = leaves &: memory &: ~:in_ram &: is_load
   ; io_raddr = load_addr
-  ; io_rdone = m_commits &: m_io_load.value
+  ; io_rdone = m_commits_other &: m_io_load.value
   ; io_rdone_addr = m_io_addr.value
-  ; io_we = m_commits &: m_io_store.value
+  ; io_we = m_commits_other &: m_io_store.value
   ; io_waddr = m_io_addr.value
   ; io_wdata = m_io_wdata.value
   ; io_wstrb = m_io_wstrb.value
