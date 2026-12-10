@@ -72,7 +72,7 @@ nextpnr-xilinx --chipdb "$chipdb" --xdc "$out/$design.xdc" \
   --log "$out/nextpnr.log"
 
 # nextpnr ignores INTERNAL_VREF; set the banks' reference voltages directly.
-python3 "$here/internal_vref.py" "$here/$design.xdc" "$PRJXRAY_DB_DIR/artix7" "$part" >> "$out/top.fasm"
+python3 "$here/internal_vref.py" "$here/$design.xdc" "$PRJXRAY_DB_DIR/artix7" "$part" "$out/top.fasm"
 
 echo "== fpga-as"
 # Write to a temporary file: a failure part-way must not leave a truncated

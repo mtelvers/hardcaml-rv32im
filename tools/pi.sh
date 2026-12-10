@@ -86,6 +86,12 @@ opam exec --switch=$switch -- dune build --root . bin/rv.exe 2>&1 && ls -la _bui
     bit=${2:?usage: $0 load BITSTREAM}
     $pi_scp "$bit" "$PI_HOST:/tmp/rv-top.bit"
     $pi "openFPGALoader -b nexys_a7_100 /tmp/rv-top.bit 2>&1 | tail -1"
+    # Loading can make the board's USB serial device go away and come back:
+    # wait for it, so that the next run doesn't race it.
+    $pi 'for n in $(seq 1 20); do
+           ls /dev/serial/by-id/usb-Digilent_Digilent_USB_Device_*-if01-port0 >/dev/null 2>&1 && break
+           sleep 0.5
+         done; sleep 2' < /dev/null
     ;;
   *)
     sed -n '2,14p' "$0"
