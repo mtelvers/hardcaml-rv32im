@@ -260,6 +260,8 @@ let create_with
       ; mem_ready = dram.mem_ready
       ; mem_rvalid = dram.mem_rvalid
       ; mem_rdata = dram.mem_rdata
+      ; mtime = mtime.value
+      ; mtip = gnd
       }
       ~devices:(fun (bus : _ System.Bus.t) ->
         let at a = bus.addr ==:. a in

@@ -45,7 +45,10 @@ let reg_names =
 
 (* [memory]: the System's (block RAM by default). With a cache, the
    backing memory has [backing_words] words and answers with [latency]. *)
+(* [~lockstep:false]: just run (from QEMU's starting state) to the end,
+   comparing nothing: for programs where QEMU legitimately differs. *)
 let run
+  ?(lockstep = true)
   ?(max_cycles = 10_000_000)
   ?(memory = System.Bram { words = 64 * 1024 })
   ?(backing_words = 1 lsl 20)
@@ -126,7 +129,9 @@ let run
     (* An instruction starting this cycle is checked first: it may be the
        store that exits. *)
     match
-      if get o.cpu.at_instruction = 1
+      if get o.cpu.at_instruction = 1 && not lockstep
+      then Ok (steps + 1)
+      else if get o.cpu.at_instruction = 1
       then
         if steps >= Array.length reference
         then Error (Ran_off_end_of_trace { steps })

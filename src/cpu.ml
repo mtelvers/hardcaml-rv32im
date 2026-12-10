@@ -39,6 +39,8 @@ module I = struct
     ; stall : 'a
     ; imem_q : 'a [@bits 32] (* the instruction at imem_addr, a cycle later *)
     ; dmem_q : 'a [@bits 32] (* the word at dmem_addr, a cycle later *)
+    ; mtime : 'a [@bits 64] (* for the time CSR *)
+    ; mtip : 'a (* the machine timer interrupt is pending *)
     }
   [@@deriving hardcaml]
 end
@@ -86,6 +88,18 @@ module Op = struct
   let op_imm = 0b0010011
   let op = 0b0110011
   let misc_mem = 0b0001111 (* FENCE, FENCE.I *)
+  let system = 0b1110011 (* CSRs, ECALL, EBREAK, MRET, WFI *)
+end
+
+(* Exception causes (mcause). *)
+module Cause = struct
+  let misaligned_fetch = 0
+  let fetch_fault = 1
+  let illegal = 2
+  let breakpoint = 3
+  let misaligned_load = 4
+  let misaligned_store = 6
+  let ecall = 11
 end
 
 (* Multiply/divide in X. *)
@@ -131,6 +145,17 @@ let create (i : _ I.t) : _ O.t =
   let div_neg_q = reg 1
   and div_neg_r = reg 1
   and div_rem = reg 1 in
+  (* Machine-mode CSRs (see the CSR table below). *)
+  let st_mie = reg 1 (* mstatus.MIE *)
+  and st_mpie = reg 1 (* mstatus.MPIE *) in
+  let ie = reg 3 (* mie: MEIE, MTIE, MSIE *) in
+  let mtvec = reg 32 in
+  let mscratch = reg 32 in
+  let mepc = reg 32 in
+  let mcause = reg 32 in
+  let mtval = reg 32 in
+  let minstret = reg 64 in
+  let mcycle = Variable.reg spec ~width:64 (* every cycle, stalled or not *) in
   (* M. *)
   let m_valid = reg 1 in
   let m_we = reg 1 in
@@ -202,10 +227,70 @@ let create (i : _ I.t) : _ O.t =
   and is_branch = is Op.branch &: (funct3 <>:. 2) &: (funct3 <>:. 3)
   and is_load = is Op.load
   and is_store = is Op.store
-  and is_op_imm = is Op.op_imm
-  and is_alu_op = is Op.op &: ((funct7 ==:. 0) |: (funct7 ==:. 0x20))
+  and is_op_imm =
+    (* Shifts: SLLI and SRLI with funct7 0, SRAI 0x20 (and so a shift
+       amount under 32); the rest take any immediate. *)
+    is Op.op_imm
+    &: mux2
+         (sel_bottom funct3 2 ==:. 1)
+         ((funct7 ==:. 0) |: ((funct3 ==:. 5) &: (funct7 ==:. 0x20)))
+         vdd
+  and is_alu_op =
+    (* funct7 0x20 only for SUB and SRA. *)
+    is Op.op &: ((funct7 ==:. 0) |: ((funct7 ==:. 0x20) &: ((funct3 ==:. 0) |: (funct3 ==:. 5))))
   and is_mop = is Op.op &: (funct7 ==:. 1)
-  and is_fence = is Op.misc_mem in
+  and is_fence = is Op.misc_mem
+  and is_csr = is Op.system &: (sel_bottom funct3 2 <>:. 0)
+  and is_ecall = x ==:. 0x0000_0073
+  and is_ebreak = x ==:. 0x0010_0073
+  and is_mret = x ==:. 0x3020_0073
+  and is_wfi = x ==:. 0x1050_0073 (* a no-op: allowed *) in
+  (* CSRs: what each address reads as. Anything else is an illegal
+     instruction, as is writing a read-only one (address bits 11..10 set).
+     Machine mode only: mstatus.MPP reads as M; the performance counters
+     3-31 and their events read as zero (allowed). *)
+  let csr_addr = x.:[31, 20] in
+  let at a = csr_addr ==:. a in
+  let within lo hi = (csr_addr >=:. lo) &: (csr_addr <=:. hi) in
+  let mip = concat_msb [ zero 20; gnd; zero 3; i.mtip; zero 3; gnd; zero 3 ] in
+  let csr_table =
+    [ at 0x300, concat_msb [ zero 19; of_int ~width:2 3; zero 3; st_mpie.value; zero 3; st_mie.value; zero 3 ]
+    ; at 0x301, of_int ~width:32 0x4000_1100 (* misa: RV32, I, M *)
+    ; at 0x302 |: at 0x303, zero 32 (* medeleg, mideleg: nothing to delegate to *)
+    ; at 0x304, concat_msb [ zero 20; ie.value.:(2); zero 3; ie.value.:(1); zero 3; ie.value.:(0); zero 3 ]
+    ; at 0x305, mtvec.value
+    ; at 0x310, zero 32 (* mstatush *)
+    ; at 0x320, zero 32 (* mcountinhibit *)
+    ; within 0x323 0x33F, zero 32 (* mhpmevent3-31 *)
+    ; at 0x340, mscratch.value
+    ; at 0x341, mepc.value
+    ; at 0x342, mcause.value
+    ; at 0x343, mtval.value
+    ; at 0x344, mip
+    ; within 0x7A0 0x7A3, zero 32 (* tselect, tdata1-3: no debug triggers *)
+    ; at 0xB00 |: at 0xC00, sel_bottom mcycle.value 32
+    ; at 0xB80 |: at 0xC80, sel_top mcycle.value 32
+    ; at 0xB02 |: at 0xC02, sel_bottom minstret.value 32
+    ; at 0xB82 |: at 0xC82, sel_top minstret.value 32
+    ; at 0xC01, sel_bottom i.mtime 32
+    ; at 0xC81, sel_top i.mtime 32
+    ; within 0xB03 0xB1F |: within 0xB83 0xB9F, zero 32 (* mhpmcounter3-31 *)
+    ; within 0xC03 0xC1F |: within 0xC83 0xC9F, zero 32 (* hpmcounter3-31 *)
+    ; within 0xF11 0xF15, zero 32 (* vendor, architecture, implementation, hart, config *)
+    ]
+  in
+  let csr_exists = List.reduce_exn ~f:( |: ) (List.map csr_table ~f:fst) in
+  let csr_old =
+    priority_select_with_default
+      ~default:(zero 32)
+      (List.map csr_table ~f:(fun (valid, value) -> { With_valid.valid; value }))
+  in
+  let csr_src = mux2 funct3.:(2) (uresize x.:[19, 15] 32) a in
+  let csr_writes = (sel_bottom funct3 2 ==:. 1) |: (x.:[19, 15] <>:. 0) in
+  let csr_new =
+    mux (sel_bottom funct3 2) [ csr_src; csr_src; csr_old |: csr_src; csr_old &: ~:csr_src ]
+  in
+  let csr_illegal = ~:csr_exists |: (csr_writes &: (csr_addr.:[11, 10] ==:. 3)) in
   let known =
     List.reduce_exn
       ~f:( |: )
@@ -220,9 +305,13 @@ let create (i : _ I.t) : _ O.t =
       ; is_alu_op
       ; is_mop
       ; is_fence
+      ; is_csr &: ~:csr_illegal
+      ; is_ecall
+      ; is_ebreak
+      ; is_mret
+      ; is_wfi
       ]
   in
-  let bad = x_valid.value &: ~:known in
   let next_pc = pc +:. 4 in
   let alu ~rhs ~sub_or_sra =
     let shamt = sel_bottom rhs 5 in
@@ -243,7 +332,37 @@ let create (i : _ I.t) : _ O.t =
   let m_done = (mstate.value ==:. Mstate.product) |: (mstate.value ==:. Mstate.quotient) in
   let complete = (~:is_mop |: m_done) &: ~:load_use in
   let hold = x_valid.value &: ((is_mop &: ~:m_done) |: load_use) in
-  let leaves = running.value &: x_valid.value &: complete &: ~:bad in
+  (* Exceptions, in priority order. Misalignment comes from the low bits of
+     the operands, not the adders (keeping it off the redirect path). *)
+  let low2 p q = (* bits 1..0 of p + q *)
+    (p.:(1) ^: q.:(1) ^: (p.:(0) &: q.:(0))) @: (p.:(0) ^: q.:(0))
+  in
+  let jalr_low = low2 a imm_i &: of_int ~width:2 2 in
+  let load_low = low2 a imm_i in
+  let store_low = low2 a imm_s in
+  let misaligned low ~funct3 =
+    ((sel_bottom funct3 2 ==:. 1) &: lsb low) |: ((sel_bottom funct3 2 ==:. 2) &: (low <>:. 0))
+  in
+  let exceptions =
+    [ ~:(msb pc), Cause.fetch_fault, pc (* fetched from outside memory *)
+    ; ~:known, Cause.illegal, x
+    ; is_ebreak, Cause.breakpoint, pc
+    ; is_ecall, Cause.ecall, zero 32
+    ; ( (is_jal &: imm_j.:(1))
+        |: (is_jalr &: jalr_low.:(1))
+        |: (is_branch &: taken &: imm_b.:(1))
+      , Cause.misaligned_fetch
+      , zero 32 (* the target: filled in below *) )
+    ; is_load &: misaligned load_low ~funct3, Cause.misaligned_load, a +: imm_i
+    ; is_store &: misaligned store_low ~funct3, Cause.misaligned_store, a +: imm_s
+    ]
+  in
+  let excepts = List.reduce_exn ~f:( |: ) (List.map exceptions ~f:(fun (c, _, _) -> c)) in
+  let ready = running.value &: x_valid.value &: complete in
+  let trap = ready &: excepts in
+  let leaves = ready &: ~:excepts in
+  (* With no trap handler yet (mtvec still 0), stop instead. *)
+  let bad = trap &: (mtvec.value ==:. 0) in
   (* Results. *)
   let negate_if c v = mux2 c (zero 32 -: v) v in
   let quotient =
@@ -270,19 +389,38 @@ let create (i : _ I.t) : _ O.t =
           (* SRAI has bit 30 set; SUB doesn't exist for immediates *)
         }
       ; { valid = is_mop; value = m_op_result }
+      ; { valid = is_csr; value = csr_old }
       ]
   in
-  let x_we = is_lui |: is_auipc |: is_jal |: is_jalr |: is_load |: is_op_imm |: is_alu_op |: is_mop in
+  let x_we =
+    is_lui |: is_auipc |: is_jal |: is_jalr |: is_load |: is_op_imm |: is_alu_op |: is_mop |: is_csr
+  in
   (* Redirection: jumps, taken branches, and FENCE (FENCE.I: whatever is
      in D may predate a store). *)
-  let redirect = leaves &: (is_jal |: is_jalr |: (is_branch &: taken) |: is_fence) in
-  let target =
+  let redirect =
+    (leaves &: (is_jal |: is_jalr |: (is_branch &: taken) |: is_fence |: is_mret)) |: (trap &: ~:bad)
+  in
+  let jump_target =
     priority_select_with_default
       ~default:next_pc
       [ { With_valid.valid = is_jal; value = pc +: imm_j }
       ; { valid = is_jalr; value = (a +: imm_i) &: of_int ~width:32 (lnot 1) }
       ; { valid = is_branch; value = pc +: imm_b }
       ]
+  in
+  (* Traps go to mtvec's base (exceptions, in either mode). *)
+  let target =
+    mux2 trap (mtvec.value &: of_int ~width:32 (lnot 3)) (mux2 is_mret mepc.value jump_target)
+  in
+  let cause, tval =
+    let pick f =
+      priority_select_with_default
+        ~default:(zero 32)
+        (List.map exceptions ~f:(fun (c, cause, tval) ->
+           { With_valid.valid = c; value = f cause tval }))
+    in
+    ( pick (fun cause _ -> of_int ~width:32 cause)
+    , pick (fun cause tval -> if cause = Cause.misaligned_fetch then jump_target else tval) )
   in
   (* Loads and stores. *)
   let load_addr = a +: imm_i in
@@ -319,9 +457,46 @@ let create (i : _ I.t) : _ O.t =
         ; m_valid <--. 0
         ; mstate <--. Mstate.first
         ]
-        [ when_
+        [ when_ running.value [ mcycle <-- mcycle.value +:. 1 ]
+        ; when_
             running.value
-            [ (* M takes what leaves X. *)
+            [ (* Counting, CSR writes, traps and returns. *)
+              when_ leaves [ minstret <-- minstret.value +:. 1 ]
+            ; when_
+                (leaves &: is_csr &: csr_writes)
+                [ switch
+                    csr_addr
+                    [ ( of_int ~width:12 0x300
+                      , [ st_mie <-- csr_new.:(3); st_mpie <-- csr_new.:(7) ] )
+                    ; ( of_int ~width:12 0x304
+                      , [ ie <-- csr_new.:(11) @: csr_new.:(7) @: csr_new.:(3) ] )
+                    ; ( of_int ~width:12 0x305
+                      , (* Modes 2 and 3 are reserved: such writes are ignored. *)
+                        [ when_ (~:(csr_new.:(1))) [ mtvec <-- csr_new ] ] )
+                    ; of_int ~width:12 0x340, [ mscratch <-- csr_new ]
+                    ; of_int ~width:12 0x341, [ mepc <-- (csr_new &: of_int ~width:32 (lnot 3)) ]
+                    ; of_int ~width:12 0x342, [ mcause <-- csr_new ]
+                    ; of_int ~width:12 0x343, [ mtval <-- csr_new ]
+                    ; ( of_int ~width:12 0xB00
+                      , [ mcycle <-- sel_top mcycle.value 32 @: csr_new ] )
+                    ; ( of_int ~width:12 0xB80
+                      , [ mcycle <-- csr_new @: sel_bottom mcycle.value 32 ] )
+                    ; ( of_int ~width:12 0xB02
+                      , [ minstret <-- sel_top minstret.value 32 @: csr_new ] )
+                    ; ( of_int ~width:12 0xB82
+                      , [ minstret <-- csr_new @: sel_bottom minstret.value 32 ] )
+                    ]
+                ]
+            ; when_ (leaves &: is_mret) [ st_mie <-- st_mpie.value; st_mpie <--. 1 ]
+            ; when_
+                (trap &: ~:bad)
+                [ mepc <-- pc
+                ; mcause <-- cause
+                ; mtval <-- tval
+                ; st_mpie <-- st_mie.value
+                ; st_mie <--. 0
+                ]
+            ; (* M takes what leaves X. *)
               m_valid <-- leaves
             ; m_we <-- x_we
             ; m_rd <-- x.:[11, 7]

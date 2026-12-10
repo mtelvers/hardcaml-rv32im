@@ -53,6 +53,8 @@ module I = struct
     ; mem_ready : 'a
     ; mem_rvalid : 'a
     ; mem_rdata : 'a [@bits 256]
+    ; mtime : 'a [@bits 64] (* the timer, for the time CSR *)
+    ; mtip : 'a (* the timer interrupt is pending *)
     }
   [@@deriving hardcaml]
 end
@@ -158,6 +160,8 @@ let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
       ; stall
       ; imem_q
       ; dmem_q
+      ; mtime = i.mtime
+      ; mtip = i.mtip
       }
   in
   let word a = uresize (srl (sel_bottom a 31) 2) 32 in

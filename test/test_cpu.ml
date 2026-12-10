@@ -58,28 +58,63 @@ let%expect_test "sort: recursion and the stack" =
     |}]
 ;;
 
-let%expect_test "the official riscv-tests: rv32ui and rv32um" =
+(* Where QEMU (our reference) legitimately differs from this core, the
+   test's own verdict decides; and two tests are for features this core
+   doesn't have (both optional). *)
+let differs_from_qemu =
+  [ "rv32mi-breakpoint", "QEMU has debug triggers; this core has none"
+  ; "rv32mi-instret_overflow", "counter values"
+  ; "rv32mi-lh-misaligned", "QEMU does misaligned accesses; this core traps them"
+  ; "rv32mi-lw-misaligned", "the same"
+  ; "rv32mi-sh-misaligned", "the same"
+  ; "rv32mi-sw-misaligned", "the same"
+  ; "rv32mi-ma_addr", "the same"
+  ]
+;;
+
+let not_applicable =
+  [ "rv32mi-pmpaddr", "needs PMP"; "rv32ui-ma_data", "needs misaligned accesses in hardware" ]
+;;
+
+let%expect_test "the official riscv-tests: rv32ui, rv32um, rv32mi (standard environment)" =
   (* Built by test/riscv-tests/build.sh from a riscv-tests checkout. *)
   let names =
     Stdlib.Sys.readdir "programs/out"
     |> Array.to_list
     |> List.filter_map ~f:(String.chop_suffix ~suffix:".elf")
-    |> List.filter ~f:(String.is_prefix ~prefix:"rv32u")
+    |> List.filter ~f:(fun n -> String.is_prefix n ~prefix:"rv32u" || String.is_prefix n ~prefix:"rv32mi")
     |> List.sort ~compare:String.compare
   in
-  let passed = ref 0 in
+  let run ~lockstep name =
+    (Lockstep.run
+       ~lockstep
+       ~elf:("programs/out/" ^ name ^ ".elf")
+       ~trace:("programs/out/" ^ name ^ ".trace")
+       ())
+      .outcome
+  in
+  let in_lockstep = ref 0
+  and own_verdict = ref 0 in
   List.iter names ~f:(fun name ->
-    let t =
-      Lockstep.run
-        ~elf:("programs/out/" ^ name ^ ".elf")
-        ~trace:("programs/out/" ^ name ^ ".trace")
-        ()
-    in
-    match t.outcome with
-    | Exited { value = 0x5555; trace_ends_here = true; _ } -> Int.incr passed
-    | outcome -> Stdio.print_s [%sexp (name : string), (outcome : Lockstep.outcome)]);
-  Stdio.printf "%d of %d pass\n" !passed (List.length names);
-  [%expect {| 50 of 50 pass |}]
+    let listed l = List.Assoc.mem l name ~equal:String.equal in
+    if listed not_applicable
+    then ()
+    else if listed differs_from_qemu
+    then (
+      match run ~lockstep:false name with
+      | Exited { value = 0x5555; _ } -> Int.incr own_verdict
+      | outcome -> Stdio.print_s [%sexp (name : string), (outcome : Lockstep.outcome)])
+    else (
+      match run ~lockstep:true name with
+      | Exited { value = 0x5555; trace_ends_here = true; _ } -> Int.incr in_lockstep
+      | outcome -> Stdio.print_s [%sexp (name : string), (outcome : Lockstep.outcome)]));
+  Stdio.printf
+    "%d tests: %d pass in lockstep with QEMU, %d pass where QEMU differs, %d not applicable\n"
+    (List.length names)
+    !in_lockstep
+    !own_verdict
+    (List.length not_applicable);
+  [%expect {| 67 tests: 58 pass in lockstep with QEMU, 7 pass where QEMU differs, 2 not applicable |}]
 ;;
 
 let%expect_test "libc_test: picolibc (printf, soft-float, malloc, qsort, setjmp)" =

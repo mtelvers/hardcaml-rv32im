@@ -25,6 +25,11 @@ let%expect_test "every lockstep program through the cache" =
     Stdlib.Sys.readdir "programs/out"
     |> Array.to_list
     |> List.filter_map ~f:(String.chop_suffix ~suffix:".trace")
+    |> List.filter ~f:(fun name ->
+      (* As in Test_cpu: these are checked there by their own verdict. *)
+      not
+        (List.Assoc.mem Test_cpu.differs_from_qemu name ~equal:String.equal
+         || List.Assoc.mem Test_cpu.not_applicable name ~equal:String.equal))
     |> List.sort ~compare:String.compare
   in
   let passed = ref 0
@@ -41,5 +46,5 @@ let%expect_test "every lockstep program through the cache" =
       cycles := !cycles + t.cycles
     | outcome -> Stdio.print_s [%sexp (name : string), (outcome : Lockstep.outcome)]);
   Stdio.printf "%d of %d match QEMU\n" !passed (List.length names);
-  [%expect {| 55 of 55 match QEMU |}]
+  [%expect {| 63 of 63 match QEMU |}]
 ;;
