@@ -103,6 +103,23 @@ runs programs on a board attached to another machine:
     tools/pi.sh load fpga/build/board_ddr/top.bit
     tools/pi.sh run doom/out/doom.elf doom1.wad@0x87000000
 
+## Open-source FPGA tools
+
+The design also builds with [openXC7](https://github.com/openXC7) (Yosys,
+nextpnr-xilinx, Project X-Ray) instead of Vivado: `fpga/openxc7.sh board`
+(block RAM) or `fpga/openxc7.sh board_ddr_50` (DDR2), in two to four
+minutes. Both pass the same 172 of 174 tests on the board as the Vivado
+builds, and Doom's timedemo runs at **22.2 fps** from DDR2. Differences:
+
+- the core runs at **50 MHz** on its own clock, crossing to the DDR2
+  controller's 75 MHz: nextpnr doesn't replicate the core's high-fanout
+  stall net the way Vivado does, and estimates 61 MHz;
+- Project X-Ray has no SSTL18 (DDR2's I/O standard), so the DDR2 pins are
+  configured as SSTL15, whose inputs are the same comparator against the
+  reference voltage, in a bank still at 1.8 V;
+- nextpnr ignores `INTERNAL_VREF`, so `fpga/internal_vref.py` adds the
+  bank's 0.9 V reference to the bitstream directly.
+
 ## Licences
 
 This project is MIT-licensed ([`LICENSE`](LICENSE)). doomgeneric is GPL-2.0 (a submodule, built separately); LiteDRAM's generated
