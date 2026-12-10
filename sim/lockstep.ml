@@ -4,8 +4,8 @@
 
 open! Base
 open Hardcaml
-open Doom_fpga
-open Doom_host
+open Hardcaml_rv32im
+open Rv32im_host
 module Sim = Cyclesim.With_interface (System.I) (Qemu_system.O)
 
 type outcome =

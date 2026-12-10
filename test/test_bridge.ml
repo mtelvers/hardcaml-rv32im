@@ -6,7 +6,7 @@
 
 open! Base
 open Hardcaml
-open Doom_fpga
+open Hardcaml_rv32im
 module Sim = Cyclesim.With_interface (Dram_bridge.I) (Dram_bridge.O)
 
 let run ~same_clock ~seed =

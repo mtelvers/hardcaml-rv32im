@@ -1,11 +1,11 @@
 (executable
  (name generate)
  (modules generate)
- (libraries doom_fpga hardcaml stdio))
+ (libraries hardcaml_rv32im hardcaml stdio))
 
 (executable
  (name rv)
  (modules rv)
- (libraries doom_host unix base stdio)
+ (libraries rv32im_host unix base stdio)
  (preprocess
   (pps ppx_jane)))

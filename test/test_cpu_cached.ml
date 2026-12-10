@@ -4,8 +4,8 @@
    each request. *)
 
 open! Base
-open Doom_fpga
-open Doom_sim
+open Hardcaml_rv32im
+open Rv32im_sim
 
 let memory = System.Cached { index_bits = 4; addr_bits = 18 }
 

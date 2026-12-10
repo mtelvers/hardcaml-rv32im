@@ -4,8 +4,8 @@
 
 open! Base
 open Hardcaml
-open Doom_fpga
-open Doom_host
+open Hardcaml_rv32im
+open Rv32im_host
 let clocks_per_bit = 4
 
 (* The board with its DDR2 side as ports, for a simulated backing memory. *)
@@ -62,9 +62,9 @@ let simulated_board ?(memory = System.Bram { words = 64 * 1024 }) () =
   and to_dram = (Cyclesim.outputs sim).to_dram in
   dram.csr_done := Bits.vdd;
   let backing =
-    Doom_sim.Backing.create
+    Rv32im_sim.Backing.create
       ~words:(1 lsl 20)
-      ~latency:(Doom_sim.Backing.random_latency ~seed:1 ~max:8)
+      ~latency:(Rv32im_sim.Backing.random_latency ~seed:1 ~max:8)
   in
   i.cpu_resetn := Bits.vdd;
   i.uart_rx := Bits.vdd;
@@ -86,7 +86,7 @@ let simulated_board ?(memory = System.Bram { words = 64 * 1024 }) () =
     (match memory with
      | Bram _ -> ()
      | Cached _ ->
-       Doom_sim.Backing.step
+       Rv32im_sim.Backing.step
          backing
          ~mem_valid:to_dram.mem_valid
          ~mem_we:to_dram.mem_we

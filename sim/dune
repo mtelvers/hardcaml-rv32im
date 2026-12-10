@@ -2,7 +2,7 @@
 ; runner.
 
 (library
- (name doom_sim)
- (libraries doom_fpga doom_host hardcaml base stdio)
+ (name rv32im_sim)
+ (libraries hardcaml_rv32im rv32im_host hardcaml base stdio)
  (preprocess
   (pps ppx_hardcaml ppx_jane)))

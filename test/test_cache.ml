@@ -8,7 +8,7 @@
 
 open! Base
 open Hardcaml
-open Doom_fpga
+open Hardcaml_rv32im
 
 let index_bits = 2
 let addr_bits = 8

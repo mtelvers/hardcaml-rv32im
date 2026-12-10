@@ -4,7 +4,7 @@
                               fpga/board_ddr_top.v's top) *)
 
 open Hardcaml
-open Doom_fpga
+open Hardcaml_rv32im
 
 let () =
   match Sys.argv with

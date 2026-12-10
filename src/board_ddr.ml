@@ -4,7 +4,7 @@
 
    One clock, LiteDRAM's 75 MHz user clock, runs everything, so Dram_bridge
    (from ZINC, where the core had its own clock) has no synchronisers. The host
-   must initialise the DDR2 (Doom_host.Ddr_init, through 'W' and 'Q')
+   must initialise the DDR2 (Rv32im_host.Ddr_init, through 'W' and 'Q')
    before loading a program: until then LiteDRAM holds the user port. *)
 
 open! Base

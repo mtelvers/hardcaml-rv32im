@@ -3,8 +3,8 @@
 ; container).
 
 (library
- (name doom_fpga_test)
- (libraries doom_fpga doom_sim hardcaml base stdio)
+ (name rv32im_test)
+ (libraries hardcaml_rv32im rv32im_sim hardcaml base stdio)
  (inline_tests
   (deps
    (glob_files programs/out/*)))

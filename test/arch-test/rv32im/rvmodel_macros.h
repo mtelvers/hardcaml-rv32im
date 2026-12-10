@@ -1,5 +1,5 @@
 # rvmodel_macros.h
-# riscv-arch-test (ACT4) DUT macros for the doom-fpga RV32IM core: the system
+# riscv-arch-test (ACT4) DUT macros for the hardcaml-rv32im RV32IM core: the system
 # of src/system.ml with QEMU virt's devices (test/programs, the board).
 # After config/sail/sail-RVI20U32/rvmodel_macros.h (BSD-3-Clause).
 # SPDX-License-Identifier: BSD-3-Clause

@@ -23,7 +23,7 @@
    'Q'  read DDR2 controller register [address]                  -> 4 bytes
 
    Status flags bit 7: memory is DDR2 (behind a cache; the host must
-   initialise it with 'W' and 'Q' first, see Doom_host.Ddr_init); bit 6:
+   initialise it with 'W' and 'Q' first, see Rv32im_host.Ddr_init); bit 6:
    the DDR2 is initialised. Commands wait for memory to be idle (a cache
    miss can hold it for a while).
 

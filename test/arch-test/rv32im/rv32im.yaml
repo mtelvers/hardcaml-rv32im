@@ -5,7 +5,7 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: rv32im
-description: the doom-fpga RV32IM core (machine mode only)
+description: the hardcaml-rv32im RV32IM core (machine mode only)
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }

@@ -35,7 +35,7 @@ case "${1:-}" in
 EOP
 cat > host/dune <<'EOP'
 (library
- (name doom_host)
+ (name rv32im_host)
  (libraries base stdio)
  (preprocess
   (pps ppx_jane)))
@@ -43,7 +43,7 @@ EOP
 cat > bin/dune <<'EOP'
 (executable
  (name rv)
- (libraries doom_host unix base stdio)
+ (libraries rv32im_host unix base stdio)
  (preprocess
   (pps ppx_jane)))
 EOP

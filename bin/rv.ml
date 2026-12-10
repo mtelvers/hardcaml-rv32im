@@ -17,7 +17,7 @@
    (tools/pi.sh sets it to run rv on the Raspberry Pi the board is on). *)
 
 open! Base
-open Doom_host
+open Rv32im_host
 
 let default_serial = "socat - /dev/ttyUSB1,b2000000,raw,echo=0"
 

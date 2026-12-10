@@ -3,7 +3,7 @@
 
 open! Base
 open Hardcaml
-open Doom_fpga
+open Hardcaml_rv32im
 
 module Harness = struct
   module I = struct

@@ -80,7 +80,7 @@ lines = [
     "kind: architecture configuration",
     "type: fully configured",
     "name: rv32im",
-    "description: the doom-fpga RV32IM core (machine mode only)",
+    "description: the hardcaml-rv32im RV32IM core (machine mode only)",
     "implemented_extensions:",
 ]
 lines += [f'  - {{ name: {n}, version: "= {v}" }}' for n, v in extensions.items()]

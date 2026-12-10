@@ -126,6 +126,29 @@ registers (see [`src/cpu.ml`](src/cpu.ml)). An earlier version froze the
 whole pipeline on a cache miss with a signal from the tag comparison;
 Vivado coped by replicating that net, nextpnr doesn't, and it made 61 MHz.
 
+## Future work
+
+- **Branch prediction.** Taken branches and jumps cost a cycle each, 8% of
+  Doom's cycles. They are also the remaining timing limit in both
+  toolchains: a taken branch's target goes from the execute stage straight
+  to the instruction cache's RAM addresses in one cycle. A branch target
+  buffer with two-bit counters in fetch would recover most of those cycles
+  and take that path off the critical list.
+- **A faster clock.** The core runs on the DDR2 controller's 75 MHz user
+  clock. Beyond that needs both the item above and either LiteDRAM
+  regenerated for a faster system clock (`ddr/generate.sh`) or the core
+  back on its own clock (`Dram_bridge` still supports crossing clock
+  domains).
+- **Optional extensions.** Compressed instructions (C: denser code, fewer
+  instruction-cache misses), user mode and PMP, external and software
+  interrupts, misaligned accesses in hardware (they trap now).
+- **Upstream.** nextpnr-xilinx accepts SSTL18 silently and builds pins with
+  no input buffer, and ignores `INTERNAL_VREF` though Project X-Ray knows
+  its bits (see `fpga/openxc7.sh` and `fpga/internal_vref.py`).
+
+The design history, measurements and the reasons behind decisions are in
+the git log.
+
 ## Licences
 
 This project is MIT-licensed ([`LICENSE`](LICENSE)). doomgeneric is GPL-2.0 (a submodule, built separately); LiteDRAM's generated

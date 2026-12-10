@@ -1,4 +1,4 @@
-(* The host side of the board's protocol (see Doom_fpga.Board), over an
+(* The host side of the board's protocol (see Hardcaml_rv32im.Board), over an
    abstract [link] so that the simulated board and the real one are driven
    by the same code. *)
 

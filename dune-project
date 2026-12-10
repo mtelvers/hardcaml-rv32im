@@ -1,15 +1,15 @@
 (lang dune 3.11)
 
-(name doom_fpga)
+(name hardcaml_rv32im)
 
 (generate_opam_files true)
 
 (license MIT)
 
 (package
- (name doom_fpga)
+ (name hardcaml_rv32im)
  (allow_empty)
- (synopsis "A RISC-V (RV32IM) CPU in Hardcaml running Doom on the Nexys A7-100T")
+ (synopsis "An RV32IM RISC-V core in Hardcaml, verified against QEMU and the architecture tests; it runs Doom on the Nexys A7-100T")
  (depends
   (ocaml
    (>= 5.3.0))

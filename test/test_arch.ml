@@ -4,7 +4,7 @@
    prints what went wrong and writes 0x13333). *)
 
 open! Base
-open Doom_sim
+open Rv32im_sim
 
 let%expect_test "riscv-arch-test" =
   let names =

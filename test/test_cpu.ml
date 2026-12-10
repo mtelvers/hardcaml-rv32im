@@ -3,7 +3,7 @@
    program must exit where QEMU's trace ends, with the same output. *)
 
 open! Base
-open Doom_sim
+open Rv32im_sim
 
 let run name =
   let t =
