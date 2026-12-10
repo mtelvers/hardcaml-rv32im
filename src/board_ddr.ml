@@ -2,9 +2,8 @@
    MiB DDR2, through LiteDRAM (ddr/build). fpga/board_ddr_top.v instantiates
    this next to [litedram_core] and owns the DDR2 pins.
 
-   Two clock domains: the core's 75 MHz (from our MMCM) and LiteDRAM's
-   75 MHz user clock (from its PLL); Dram_bridge (from ZINC) crosses
-   between them. The host
+   One clock: LiteDRAM's 75 MHz user clock runs everything, so Dram_bridge
+   (from ZINC, where the core had its own clock) has no synchronisers. The host
    must initialise the DDR2 (Doom_host.Ddr_init, through 'W' and 'Q')
    before loading a program: until then LiteDRAM holds the user port. *)
 
@@ -57,11 +56,11 @@ end
 let memory = System.Cached { index_bits = 12; addr_bits = 25 }
 
 let create (i : _ I.t) : _ O.t =
-  let clocking = Clocking.mhz_75 i.clock in
-  let clock = clocking.clock in
+  let clock = i.dram_clock in
+  let running = i.cpu_resetn &: ~:(i.dram_clear) in
   let reset =
     let free = Reg_spec.create ~clock () in
-    reg free (reg free ~:(i.cpu_resetn &: clocking.locked))
+    reg free (reg free ~:running)
   in
   let from_dram = Board.From_dram.Of_signal.wires () in
   let board, _pixel, to_dram =
@@ -72,7 +71,7 @@ let create (i : _ I.t) : _ O.t =
       ~memory
       ~dram:from_dram
       { Board.I.clock
-      ; cpu_resetn = i.cpu_resetn &: clocking.locked
+      ; cpu_resetn = running
       ; uart_rx = i.uart_rx
       ; ps2_clk = i.ps2_clk
       ; ps2_data = i.ps2_data
@@ -80,6 +79,7 @@ let create (i : _ I.t) : _ O.t =
   in
   let bridge =
     Dram_bridge.create
+      ~same_clock:true
       { Dram_bridge.I.clock
       ; clear = reset
       ; dram_clock = i.dram_clock

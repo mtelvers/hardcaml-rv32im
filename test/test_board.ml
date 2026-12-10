@@ -270,7 +270,7 @@ let%expect_test "with DDR2 (simulated) behind the cache: load, run, read back" =
   [%expect {|
     "Hello, RISC-V!\n"
     (true 0x5555 128 false)
-    ((memory_stalls 40) (load_use 31) (redirects 19) (mul_div 0) (i_misses 0)
+    ((memory_stalls 43) (load_use 31) (redirects 19) (mul_div 0) (i_misses 0)
      (d_misses 3) (evictions 2))
     "echo> THROUGH THE CACHE\n"
     (true 0x5555 521 false)

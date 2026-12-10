@@ -83,9 +83,10 @@ module State = struct
     | Run
     | Release
     | Victim (* allocation: the line's tag, dirty bit and data *)
-    | Evict_send
     | Fill_request
     | Fill_wait
+    | Evict_send
+    | After_fill
     | Commit
     | I_check_read
     | I_check
@@ -124,6 +125,7 @@ let create ?(name = "cache") ~addr_bits ~index_bits (i : _ I.t) : _ O.t =
   let alloc_for = reg 2 in
   let victim_tag = reg tag_bits in
   let victim_line = reg 256 in
+  let victim_dirty = reg 1 in
   let hold_i = reg 32 in
   let hold_d = reg 32 in
   let fwd_i = reg 1 in
@@ -294,15 +296,8 @@ let create ?(name = "cache") ~addr_bits ~index_bits (i : _ I.t) : _ O.t =
           , let entry = tag_d in
             [ victim_tag <-- tag_field entry
             ; victim_line <-- line_d
-            ; if_ (msb entry &: dirty) [ sm.set_next Evict_send ] [ sm.set_next Fill_request ]
-            ] )
-        ; ( Evict_send
-          , let line = victim_tag.value @: index alloc_addr.value @: zero offset_bits in
-            [ mem_valid <-- vdd
-            ; mem_we <-- vdd
-            ; mem_addr <-- line_addr (uresize line 32)
-            ; mem_wdata <-- victim_line.value
-            ; when_ i.mem_ready [ sm.set_next Fill_request ]
+            ; victim_dirty <-- (msb entry &: dirty)
+            ; sm.set_next Fill_request
             ] )
         ; ( Fill_request
           , [ mem_valid <-- vdd
@@ -323,15 +318,33 @@ let create ?(name = "cache") ~addr_bits ~index_bits (i : _ I.t) : _ O.t =
                 ; dirty_we <-- vdd
                 ; dirty_waddr <-- index alloc_addr.value
                 ; dirty_wdata <-- gnd
-                ; switch
-                    alloc_for.value
-                    [ ( of_int ~width:2 for_i
-                      , [ hold_i <-- word_of i.mem_rdata ri_addr.value; sm.set_next Release ] )
-                    ; ( of_int ~width:2 for_d_read
-                      , [ hold_d <-- word_of i.mem_rdata d_addr.value ] @ after_d )
-                    ; of_int ~width:2 for_d_write, [ sm.set_next Commit ]
-                    ; of_int ~width:2 3, [ sm.set_next Release ]
-                    ]
+                ; when_
+                    (alloc_for.value ==:. for_i)
+                    [ hold_i <-- word_of i.mem_rdata ri_addr.value ]
+                ; when_
+                    (alloc_for.value ==:. for_d_read)
+                    [ hold_d <-- word_of i.mem_rdata d_addr.value ]
+                ; if_ victim_dirty.value [ sm.set_next Evict_send ] [ sm.set_next After_fill ]
+                ]
+            ] )
+        ; (* The old line, if dirty, goes back after the new one is in: the
+             backing memory may take it and write it while the core goes
+             on. *)
+          ( Evict_send
+          , let line = victim_tag.value @: index alloc_addr.value @: zero offset_bits in
+            [ mem_valid <-- vdd
+            ; mem_we <-- vdd
+            ; mem_addr <-- line_addr (uresize line 32)
+            ; mem_wdata <-- victim_line.value
+            ; when_ i.mem_ready [ sm.set_next After_fill ]
+            ] )
+        ; ( After_fill
+          , [ switch
+                alloc_for.value
+                [ of_int ~width:2 for_i, [ sm.set_next Release ]
+                ; of_int ~width:2 for_d_read, after_d
+                ; of_int ~width:2 for_d_write, [ sm.set_next Commit ]
+                ; of_int ~width:2 3, [ sm.set_next Release ]
                 ]
             ] )
         ; Commit, commit @ after_d

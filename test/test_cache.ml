@@ -159,15 +159,15 @@ let run ~seed ~cycles ~address_words =
 
 let%expect_test "random traffic over 64 words (8 lines for 4 slots)" =
   run ~seed:1 ~cycles:200_000 ~address_words:64;
-  [%expect {| checked 23308 answers, 0 wrong |}]
+  [%expect {| checked 21793 answers, 0 wrong |}]
 ;;
 
 let%expect_test "random traffic over the whole backing memory" =
   run ~seed:2 ~cycles:200_000 ~address_words:words;
-  [%expect {| checked 14732 answers, 0 wrong |}]
+  [%expect {| checked 13643 answers, 0 wrong |}]
 ;;
 
 let%expect_test "random traffic over 32 words (fits: mostly hits, forwarding)" =
   run ~seed:3 ~cycles:100_000 ~address_words:32;
-  [%expect {| checked 92343 answers, 0 wrong |}]
+  [%expect {| checked 92354 answers, 0 wrong |}]
 ;;

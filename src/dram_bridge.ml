@@ -6,7 +6,13 @@
    The two sides hand over with toggles through two-flop synchronisers: the
    requester sets up its request registers, then flips [req]; the DRAM side
    sees the flip, does the access, sets up the answer and flips [ack]. Each
-   side's registers are stable while the other reads them. *)
+   side's registers are stable while the other reads them. With
+   [~same_clock:true] (the core on LiteDRAM's clock) there are no
+   synchronisers, just the toggles.
+
+   A line write is answered ([mem_ready]) as soon as it is taken, and done
+   while the cache goes on; the next request waits for it. (After ZINC's
+   bridge, which waited.) *)
 
 open! Base
 open Hardcaml
@@ -67,6 +73,7 @@ end
 module Core_state = struct
   type t =
     | Idle
+    | Writing (* a line write, already answered *)
     | Waiting
     | Answer (* mem_ready this cycle; a read's data the next *)
     | Read_data
@@ -83,11 +90,11 @@ module Dram_state = struct
   [@@deriving compare, enumerate, sexp_of]
 end
 
-let create (i : _ I.t) : _ O.t =
+let create ?(same_clock = false) (i : _ I.t) : _ O.t =
   let open Always in
   let spec = Reg_spec.create ~clock:i.clock ~clear:i.clear () in
   let dspec = Reg_spec.create ~clock:i.dram_clock ~clear:i.dram_clear () in
-  let sync spec x = reg spec (reg spec x) in
+  let sync spec x = if same_clock then x else reg spec (reg spec x) in
   (* Core side: the request, held until answered. *)
   let csm = State_machine.create (module Core_state) spec in
   let req = Variable.reg spec ~width:1 in
@@ -142,9 +149,14 @@ let create (i : _ I.t) : _ O.t =
                    ; addr <-- i.mem_addr
                    ; wdata <-- i.mem_wdata
                    ; req <-- ~:(req.value)
-                   ; csm.set_next Waiting
+                   ; if_ i.mem_we [ csm.set_next Writing ] [ csm.set_next Waiting ]
                    ]
                    []
+            ] )
+        ; ( Writing
+          , [ when_
+                (ack_synced <>: ack_seen.value)
+                [ ack_seen <-- ack_synced; csm.set_next Idle ]
             ] )
         ; ( Waiting
           , [ when_
@@ -203,7 +215,7 @@ let create (i : _ I.t) : _ O.t =
         ]
     ];
   let in_register = dsm.is Register in
-  { O.mem_ready = csm.is Answer
+  { O.mem_ready = (csm.is Answer &: ~:(we.value)) |: (csm.is Idle &: ~:(i.csr_start) &: i.mem_valid &: i.mem_we)
   ; mem_rvalid = csm.is Read_data
   ; mem_rdata = answer.value
   ; csr_done = csr_done.value

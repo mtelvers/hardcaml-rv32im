@@ -114,11 +114,4 @@ set_property INTERNAL_VREF 0.900 [get_iobanks 34]
 set_false_path -quiet -through [get_nets -hierarchical -filter {mr_ff == TRUE}]
 set_false_path -quiet -to [get_pins -filter {REF_PIN_NAME == PRE} -of_objects [get_cells -hierarchical -filter {ars_ff1 == TRUE || ars_ff2 == TRUE}]]
 set_max_delay 2 -quiet -from [get_pins -filter {REF_PIN_NAME == C} -of_objects [get_cells -hierarchical -filter {ars_ff1 == TRUE}]] -to [get_pins -filter {REF_PIN_NAME == D} -of_objects [get_cells -hierarchical -filter {ars_ff2 == TRUE}]]
-
-## The core (our MMCM, 50 MHz) and LiteDRAM's user clock (its PLL, 75 MHz) only
-## meet in Dram_bridge, which hands over with toggles through two-flop
-## synchronisers and holds its request and answer registers steady while the
-## other side reads them: the crossings aren't timed paths.
-set_clock_groups -asynchronous \
-  -group [get_clocks -of_objects [get_pins rv/mmcm/CLKOUT0]] \
-  -group [get_clocks -of_objects [get_pins dram/PLLE2_ADV/CLKOUT1]]
+## The whole design runs on LiteDRAM's user clock (src/board_ddr.ml).
