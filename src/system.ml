@@ -64,8 +64,10 @@ end
 (* Accesses to devices: each for one cycle. *)
 module Bus = struct
   type 'a t =
-    { re : 'a
+    { re : 'a (* answer (next cycle), changing nothing *)
     ; raddr : 'a [@bits 32]
+    ; rdone : 'a (* a read answered earlier takes effect (a FIFO pops) *)
+    ; rdone_addr : 'a [@bits 32]
     ; we : 'a
     ; waddr : 'a [@bits 32]
     ; wdata : 'a [@bits 32]
@@ -264,6 +266,8 @@ let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
   let bus =
     { Bus.re = cpu.io_re
     ; raddr = cpu.io_raddr
+    ; rdone = cpu.io_rdone
+    ; rdone_addr = cpu.io_rdone_addr
     ; we = cpu.io_we
     ; waddr = cpu.io_waddr
     ; wdata = cpu.io_wdata

@@ -21,9 +21,10 @@
      when its line is on its way (X waits while the cache isn't ready);
    - traps and MRET are taken in M through [kill] in the same way.
    Since nothing younger than M can have changed anything, cancelling it is
-   always safe. Device reads can't be repeated (a UART read takes a byte),
-   so one waits in X until M holds no access that might be cancelled;
-   device writes happen in M.
+   always safe. Devices see a read twice: from X, to answer it (without
+   changing anything), and from M as it commits ([io_rdone]: when a UART
+   read takes its byte, for instance); and writes from M. A device read
+   waits in X while M holds an access it must follow.
 
    M's result is forwarded to X, except a late one (loaded data or a CSR's
    value, which M produces): an instruction using that waits a cycle in X.
@@ -74,8 +75,10 @@ module O = struct
     ; dmem_wdata : 'a [@bits 32] (* already in its byte lanes *)
     ; dmem_wstrb : 'a [@bits 4]
     ; kill : 'a (* last cycle's data request is cancelled (a register) *)
-    ; io_re : 'a (* devices: a read from X ... *)
+    ; io_re : 'a (* devices: a read from X, to answer ... *)
     ; io_raddr : 'a [@bits 32]
+    ; io_rdone : 'a (* ... and done, from M (when it may take effect) *)
+    ; io_rdone_addr : 'a [@bits 32]
     ; io_we : 'a (* ... and a write from M *)
     ; io_waddr : 'a [@bits 32]
     ; io_wdata : 'a [@bits 32]
@@ -477,7 +480,7 @@ let create (i : _ I.t) : _ O.t =
     &: is_load
     &: ~:in_ram
     &: m_valid.value
-    &: (m_ram.value |: m_io_store.value)
+    &: (m_ram.value |: m_io_store.value |: m_io_load.value)
   in
   let hold = x_live &: (late_use |: mop_busy |: ram_wait |: io_wait) in
   (* The timer interrupt, taken in place of X's instruction (before a
@@ -639,7 +642,7 @@ let create (i : _ I.t) : _ O.t =
             ; m_load <-- (ram_access &: is_load)
             ; m_io_load <-- (leaves &: memory &: ~:in_ram &: is_load)
             ; m_io_store <-- (leaves &: memory &: ~:in_ram &: is_store)
-            ; m_io_addr <-- store_addr
+            ; m_io_addr <-- mem_addr
             ; m_io_wdata <-- wdata
             ; m_io_wstrb <-- wstrb
             ; m_load_ofs <-- sel_bottom load_addr 2
@@ -752,6 +755,8 @@ let create (i : _ I.t) : _ O.t =
   ; kill = kill.value
   ; io_re = leaves &: memory &: ~:in_ram &: is_load
   ; io_raddr = load_addr
+  ; io_rdone = m_commits &: m_io_load.value
+  ; io_rdone_addr = m_io_addr.value
   ; io_we = m_commits &: m_io_store.value
   ; io_waddr = m_io_addr.value
   ; io_wdata = m_io_wdata.value

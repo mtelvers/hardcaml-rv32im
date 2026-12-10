@@ -264,7 +264,7 @@ let create_with
       }
       ~devices:(fun (bus : _ System.Bus.t) ->
         let writes a = bus.we &: (bus.waddr ==:. a)
-        and reads a = bus.re &: (bus.raddr ==:. a) in
+        and reads a = bus.rdone &: (bus.rdone_addr ==:. a) (* done: pop *) in
         prog_out_push <== writes uart_base;
         prog_out_data <== sel_bottom bus.wdata 8;
         prog_in_pop <== (reads uart_base &: ~:(prog_in.empty));
