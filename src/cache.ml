@@ -7,20 +7,19 @@
    (After ZINC's cache, which had one cache per port: code and data were
    separate memories there.)
 
-   The protocol for each port is the core's: a request in cycle t is
-   answered in t+1, unless [stall] is high in t+1, in which case the answer
-   is there in the first cycle [stall] is low again. Requests are only
-   taken while [freeze] (anything holding the core, this cache included) is
-   low.
+   The protocol, for each port: a request is taken in a cycle [ready] is
+   high (a register: the cache is running, not filling a line), and in the
+   next cycle its answer is either valid ([i_valid], [d_valid]: it hit) or
+   not, and then the requester asks again later. Nothing here holds the
+   requester: a miss starts the line's fill in the background, with [ready]
+   low until the line is in; requests taken in the cycle a miss is found
+   are answered as not valid too. A write commits in the cycle its answer
+   is valid, unless [kill] (a register in the requester, cancelling the
+   request being answered) is high.
 
    A request is taken in cycle t (the RAMs read at its address) and checked
-   in t+1 against the tags. A write that hits is committed in t+1; a read
-   issued in t+1 of the same word gets the new value forwarded. On a miss,
-   [stall] rises in t+1 and a state machine deals with the data port first
-   (allocating its line, reading or committing), then the instruction port
-   (whose line it checks again: the data port's allocation may have
-   changed things), and keeps both answers in [hold_*] until the core moves
-   again.
+   in t+1 against the tags. A read issued in t+1 of the word a write is
+   committing then gets the new value forwarded.
 
    The block RAMs have two address ports each, and the cache needs three
    (two reads and a write), so the data and tags are kept twice, one copy
@@ -28,13 +27,22 @@
    byte-wide RAMs), so a line goes in from the backing memory, or out to
    it, in one cycle; the word asked for is picked from the line read.
 
+   A missed data access is completed by its fill: a load's word is kept,
+   and a write is merged into the line as it goes in. Asked again (the
+   requester's replay), it is answered from that, even if the line has been
+   replaced meanwhile (by the fill for the replayed instruction's fetch: in
+   a direct-mapped cache the two may share a line, and each would evict the
+   other for ever). Any other data request forgets it; a write matches only
+   with the same data and strobes.
+
    A fetch of the word a write in the same cycle is writing gets either
-   value (the old one if it hits, the new one if it missed). RISC-V only
-   promises that fetches see stores after a FENCE.I.
+   value. RISC-V only promises that fetches see stores after a FENCE.I.
 
    Lines are 8 words, and the backing memory is reached a line at a time
    (256 bits, word 0 lowest): a request held until [mem_ready]; a read's
-   data later, with [mem_rvalid]. One request is ever outstanding. *)
+   data later, with [mem_rvalid]. The new line is fetched before the old
+   one (if dirty) is written back, so the backing memory may write it back
+   while the cache is running again. *)
 
 open! Base
 open Hardcaml
@@ -47,7 +55,7 @@ module I = struct
   type 'a t =
     { clock : 'a
     ; clear : 'a
-    ; freeze : 'a
+    ; kill : 'a (* the data request being answered is cancelled *)
     ; i_re : 'a
     ; i_addr : 'a [@bits 32] (* word addresses, from 0 *)
     ; d_re : 'a
@@ -64,9 +72,11 @@ end
 
 module O = struct
   type 'a t =
-    { i_q : 'a [@bits 32]
+    { ready : 'a (* requests are taken this cycle (a register) *)
+    ; i_valid : 'a (* the answer to last cycle's fetch: it hit *)
+    ; i_q : 'a [@bits 32]
+    ; d_valid : 'a (* last cycle's data request hit (and a write committed) *)
     ; d_q : 'a [@bits 32]
-    ; stall : 'a
     ; mem_valid : 'a
     ; mem_we : 'a
     ; mem_addr : 'a [@bits 32] (* line address: word address / 8 *)
@@ -81,22 +91,12 @@ end
 module State = struct
   type t =
     | Run
-    | Release
     | Victim (* allocation: the line's tag, dirty bit and data *)
     | Fill_request
     | Fill_wait
     | Evict_send
-    | After_fill
-    | Commit
-    | I_check_read
-    | I_check
   [@@deriving compare, enumerate, sexp_of]
 end
-
-(* What a line is being allocated for. *)
-let for_i = 0
-let for_d_read = 1
-let for_d_write = 2
 
 (* [addr_bits]: word address bits of the backing memory; [index_bits]: log2
    of the number of lines. *)
@@ -111,7 +111,7 @@ let create ?(name = "cache") ~addr_bits ~index_bits (i : _ I.t) : _ O.t =
   let index a = a.:[word_bits - 1, offset_bits] in
   let offset a = sel_bottom a offset_bits in
   let tag_of a = a.:[addr_bits - 1, word_bits] in
-  (* The accepted requests. *)
+  (* The requests taken last cycle. *)
   let ri_valid = reg 1 in
   let ri_addr = reg 32 in
   let rd_valid = reg 1 in
@@ -119,15 +119,21 @@ let create ?(name = "cache") ~addr_bits ~index_bits (i : _ I.t) : _ O.t =
   let d_addr = reg 32 in
   let w_data = reg 32 in
   let w_strb = reg 4 in
-  (* The miss handler. *)
-  let i_pending = reg 1 in
+  (* The line being filled, and the data access it is for, if any. *)
   let alloc_addr = reg 32 in
-  let alloc_for = reg 2 in
+  let alloc_d = reg 1 in
+  let alloc_store = reg 1 in
+  let alloc_data = reg 32 in
+  let alloc_strb = reg 4 in
+  (* The access a data fill completed, until asked again. *)
+  let saved_valid = reg 1 in
+  let saved_addr = reg 32 in
+  let saved_store = reg 1 in
+  let saved_data = reg 32 (* a load's word, or the write's data *) in
+  let saved_strb = reg 4 in
   let victim_tag = reg tag_bits in
   let victim_line = reg 256 in
   let victim_dirty = reg 1 in
-  let hold_i = reg 32 in
-  let hold_d = reg 32 in
   let fwd_i = reg 1 in
   let fwd_d = reg 1 in
   let fwd_data = reg 32 in
@@ -207,43 +213,56 @@ let create ?(name = "cache") ~addr_bits ~index_bits (i : _ I.t) : _ O.t =
   in
   let tag_field entry = sel_bottom entry tag_bits in
   let hit entry addr = msb entry &: (tag_field entry ==: tag_of addr) in
-  let i_ok = ~:(ri_valid.value) |: hit tag_i ri_addr.value in
-  let d_ok = ~:(rd_valid.value |: w_valid.value) |: hit tag_d d_addr.value in
   let running = sm.is Run in
-  let q_i_now = mux2 fwd_i.value fwd_data.value (word_of line_i ri_addr.value) in
-  let q_d_now = mux2 fwd_d.value fwd_data.value (word_of line_d d_addr.value) in
-  let miss = running &: ~:(i_ok &: d_ok) in
-  let stall = miss |: ~:(running |: sm.is Release) in
-  let accept = ~:(i.freeze) in
+  let ready = running in
+  let i_hit = running &: ri_valid.value &: hit tag_i ri_addr.value in
+  let d_asked = running &: (rd_valid.value |: w_valid.value) in
+  (* The access a fill completed, asked again. *)
+  let d_saved =
+    d_asked
+    &: saved_valid.value
+    &: (d_addr.value ==: saved_addr.value)
+    &: mux2
+         w_valid.value
+         (saved_store.value
+          &: (w_data.value ==: saved_data.value)
+          &: (w_strb.value ==: saved_strb.value))
+         ~:(saved_store.value)
+  in
+  let d_hit = d_asked &: hit tag_d d_addr.value &: ~:d_saved in
+  let i_missed = running &: ri_valid.value &: ~:(hit tag_i ri_addr.value) in
+  let d_missed = d_asked &: ~:(hit tag_d d_addr.value) &: ~:d_saved &: ~:(i.kill) in
+  let q_i = mux2 fwd_i.value fwd_data.value (word_of line_i ri_addr.value) in
+  let q_d =
+    mux2
+      d_saved
+      saved_data.value
+      (mux2 fwd_d.value fwd_data.value (word_of line_d d_addr.value))
+  in
+  let committing = w_valid.value &: d_hit &: ~:(i.kill) in
   (* The word at [d_addr] with the write merged in. *)
   let merged =
     concat_lsb
       (List.init 4 ~f:(fun n ->
-         mux2 w_strb.value.:(n) w_data.value.:[(8 * n) + 7, 8 * n] q_d_now.:[(8 * n) + 7, 8 * n]))
-  in
-  let commit =
-    [ data_we <-- log_shift sll (uresize w_strb.value 32) (offset d_addr.value @: zero 2)
-    ; data_waddr <-- index d_addr.value
-    ; data_wdata <-- repeat w_data.value 8
-    ; dirty_we <-- vdd
-    ; dirty_waddr <-- index d_addr.value
-    ; dirty_wdata <-- vdd
-    ]
+         mux2 w_strb.value.:(n) w_data.value.:[(8 * n) + 7, 8 * n] q_d.:[(8 * n) + 7, 8 * n]))
   in
   (* The line's tag, dirty bit and data are read now, for [Victim]. *)
-  let allocate addr ~for_ =
+  let allocate addr ~for_d =
     [ alloc_addr <-- addr
-    ; alloc_for <-- for_
+    ; alloc_d <--. Bool.to_int for_d
+    ; alloc_store <-- w_valid.value
+    ; alloc_data <-- w_data.value
+    ; alloc_strb <-- w_strb.value
     ; tag_raddr_d <-- index addr
     ; data_raddr_d <-- index addr
     ; sm.set_next Victim
     ]
   in
-  let after_d = [ if_ i_pending.value [ sm.set_next I_check_read ] [ sm.set_next Release ] ] in
   let line_addr word = uresize (srl word offset_bits) 32 in
   compile
-    [ when_
-        accept
+    [ (* Requests are taken while running; otherwise none are pending. *)
+      if_
+        ready
         [ ri_valid <-- i.i_re
         ; ri_addr <-- i.i_addr
         ; rd_valid <-- i.d_re
@@ -256,42 +275,37 @@ let create ?(name = "cache") ~addr_bits ~index_bits (i : _ I.t) : _ O.t =
         ; tag_raddr_i <-- index i.i_addr
         ; tag_raddr_d <-- index i.d_addr
         ]
+        [ ri_valid <--. 0; rd_valid <--. 0; w_valid <--. 0 ]
     ; fwd_i <--. 0
     ; fwd_d <--. 0
     ; sm.switch
         [ ( Run
           , [ when_
-                (w_valid.value &: d_ok)
-                (commit
-                 @ [ (* A request now for the same word sees the write. *)
-                     fwd_i <-- (accept &: i.i_re &: (i.i_addr ==: d_addr.value))
-                   ; fwd_d
-                     <-- (accept &: (i.d_re |: i.d_we) &: (i.d_addr ==: d_addr.value))
-                   ; fwd_data <-- merged
-                   ])
-            ; if_
-                miss
-                [ hold_i <-- q_i_now
-                ; hold_d <-- q_d_now
-                ; i_pending <-- ~:i_ok
-                ; if_
-                    d_ok
-                    [ sm.set_next I_check_read ]
-                    (allocate
-                       d_addr.value
-                       ~for_:
-                         (mux2
-                            w_valid.value
-                            (of_int ~width:2 for_d_write)
-                            (of_int ~width:2 for_d_read)))
+                committing
+                [ data_we <-- log_shift sll (uresize w_strb.value 32) (offset d_addr.value @: zero 2)
+                ; data_waddr <-- index d_addr.value
+                ; data_wdata <-- repeat w_data.value 8
+                ; dirty_we <-- vdd
+                ; dirty_waddr <-- index d_addr.value
+                ; dirty_wdata <-- vdd
+                ; (* A request now for the same word sees the write. *)
+                  fwd_i <-- (i.i_re &: (i.i_addr ==: d_addr.value))
+                ; fwd_d <-- ((i.d_re |: i.d_we) &: (i.d_addr ==: d_addr.value))
+                ; fwd_data <-- merged
                 ]
-                [ (* Something else holds the core: keep the answers. *)
-                  when_
-                    i.freeze
-                    [ hold_i <-- q_i_now; hold_d <-- q_d_now; sm.set_next Release ]
+            ; (* A miss: fetch its line (the data port's first). Not while a
+                 write commits: the old line, read now to be written back,
+                 wouldn't have it (the fetch is asked again anyway). *)
+              if_
+                d_missed
+                (allocate d_addr.value ~for_d:true)
+                [ when_
+                    (i_missed &: ~:(i.kill) &: ~:committing)
+                    (allocate ri_addr.value ~for_d:false)
                 ]
+            ; (* Any other data request forgets the completed access. *)
+              when_ d_asked [ saved_valid <--. 0 ]
             ] )
-        ; Release, [ when_ accept [ sm.set_next Run ] ]
         ; ( Victim
           , let entry = tag_d in
             [ victim_tag <-- tag_field entry
@@ -304,73 +318,67 @@ let create ?(name = "cache") ~addr_bits ~index_bits (i : _ I.t) : _ O.t =
             ; mem_addr <-- line_addr alloc_addr.value
             ; when_ i.mem_ready [ sm.set_next Fill_wait ]
             ] )
-        ; (* The line arrives: into the RAMs in one cycle, and the word
-             asked for straight to its answer. *)
+        ; (* The line arrives: into the RAMs in one cycle. *)
           ( Fill_wait
-          , [ when_
+          , let storing = alloc_d.value &: alloc_store.value in
+            (* A missed write, merged into the line. *)
+            let lanes =
+              log_shift sll (uresize alloc_strb.value 32) (offset alloc_addr.value @: zero 2)
+            in
+            let line =
+              concat_lsb
+                (List.init 32 ~f:(fun n ->
+                   mux2
+                     (storing &: lanes.:(n))
+                     alloc_data.value.:[(8 * (n % 4)) + 7, 8 * (n % 4)]
+                     i.mem_rdata.:[(8 * n) + 7, 8 * n]))
+            in
+            [ when_
                 i.mem_rvalid
                 [ data_we <-- ones 32
                 ; data_waddr <-- index alloc_addr.value
-                ; data_wdata <-- i.mem_rdata
+                ; data_wdata <-- line
                 ; tag_we <-- vdd
                 ; tag_waddr <-- index alloc_addr.value
                 ; tag_wdata <-- vdd @: tag_of alloc_addr.value
                 ; dirty_we <-- vdd
                 ; dirty_waddr <-- index alloc_addr.value
-                ; dirty_wdata <-- gnd
+                ; dirty_wdata <-- storing
                 ; when_
-                    (alloc_for.value ==:. for_i)
-                    [ hold_i <-- word_of i.mem_rdata ri_addr.value ]
-                ; when_
-                    (alloc_for.value ==:. for_d_read)
-                    [ hold_d <-- word_of i.mem_rdata d_addr.value ]
-                ; if_ victim_dirty.value [ sm.set_next Evict_send ] [ sm.set_next After_fill ]
+                    alloc_d.value
+                    [ saved_valid <--. 1
+                    ; saved_addr <-- alloc_addr.value
+                    ; saved_store <-- alloc_store.value
+                    ; saved_data
+                      <-- mux2 alloc_store.value alloc_data.value (word_of i.mem_rdata alloc_addr.value)
+                    ; saved_strb <-- alloc_strb.value
+                    ]
+                ; if_ victim_dirty.value [ sm.set_next Evict_send ] [ sm.set_next Run ]
                 ]
             ] )
         ; (* The old line, if dirty, goes back after the new one is in: the
-             backing memory may take it and write it while the core goes
-             on. *)
+             backing memory may take it and write it while the cache runs. *)
           ( Evict_send
           , let line = victim_tag.value @: index alloc_addr.value @: zero offset_bits in
             [ mem_valid <-- vdd
             ; mem_we <-- vdd
             ; mem_addr <-- line_addr (uresize line 32)
             ; mem_wdata <-- victim_line.value
-            ; when_ i.mem_ready [ sm.set_next After_fill ]
-            ] )
-        ; ( After_fill
-          , [ switch
-                alloc_for.value
-                [ of_int ~width:2 for_i, [ sm.set_next Release ]
-                ; of_int ~width:2 for_d_read, after_d
-                ; of_int ~width:2 for_d_write, [ sm.set_next Commit ]
-                ; of_int ~width:2 3, [ sm.set_next Release ]
-                ]
-            ] )
-        ; Commit, commit @ after_d
-        ; ( I_check_read
-          , [ tag_raddr_i <-- index ri_addr.value
-            ; data_raddr_i <-- index ri_addr.value
-            ; sm.set_next I_check
-            ] )
-        ; ( I_check
-          , [ if_
-                (hit tag_i ri_addr.value)
-                [ hold_i <-- word_of line_i ri_addr.value; sm.set_next Release ]
-                (allocate ri_addr.value ~for_:(of_int ~width:2 for_i))
+            ; when_ i.mem_ready [ sm.set_next Run ]
             ] )
         ]
     ];
-  let releasing = sm.is Release in
-  { O.i_q = mux2 releasing hold_i.value q_i_now
-  ; d_q = mux2 releasing hold_d.value q_d_now
-  ; stall
+  { O.ready
+  ; i_valid = i_hit
+  ; i_q = q_i
+  ; d_valid = d_hit |: d_saved
+  ; d_q = q_d
   ; mem_valid = mem_valid.value
   ; mem_we = mem_we.value
   ; mem_addr = mem_addr.value
   ; mem_wdata = mem_wdata.value
-  ; perf_i_miss = sm.is I_check &: ~:(hit tag_i ri_addr.value)
-  ; perf_d_miss = running &: ~:d_ok
+  ; perf_i_miss = i_missed &: ~:d_missed &: ~:(i.kill) &: ~:committing
+  ; perf_d_miss = d_missed
   ; perf_evict = sm.is Evict_send &: i.mem_ready
   }
 ;;

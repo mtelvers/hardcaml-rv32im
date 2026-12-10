@@ -170,7 +170,7 @@ let%expect_test "the program's input: echo in upper case" =
   run_program link "board_echo" ~input:"hello, board\n";
   [%expect {|
     "echo> HELLO, BOARD\n"
-    (true 0x5555 416 false)
+    (true 0x5555 413 false)
     |}]
 ;;
 
@@ -270,10 +270,10 @@ let%expect_test "with DDR2 (simulated) behind the cache: load, run, read back" =
   [%expect {|
     "Hello, RISC-V!\n"
     (true 0x5555 128 false)
-    ((memory_stalls 43) (load_use 31) (redirects 19) (mul_div 0) (i_misses 0)
+    ((memory_stalls 36) (load_use 32) (redirects 21) (mul_div 0) (i_misses 0)
      (d_misses 3) (evictions 2))
     "echo> THROUGH THE CACHE\n"
-    (true 0x5555 521 false)
+    (true 0x5555 518 false)
     (0x4030201 0x8070605)
     (0xddccbbaa)
     |}]

@@ -16,7 +16,7 @@
    'X'  stop the core
    'P'  ping                                     -> "RV32"
    'T'  performance counters (since 'G')         -> 7 x 8 bytes, big-endian:
-        cycles stalled on memory, load-use bubbles, redirects (jumps and
+        cycles memory is filling a line, load-use bubbles, redirects (jumps and
         taken branches), multiply/divide cycles, instruction misses, data
         misses, dirty lines written back
    'W'  write DDR2 controller register [address] (a byte address) -> "k"
@@ -194,6 +194,7 @@ let create_with
   (* A word for memory, held until memory takes it (in a cycle it isn't
      busy). *)
   let load_pending = reg 1 in
+  let load_taken = reg 1 (* presented last cycle and taken: answered now *) in
   let load_addr = reg 32 in
   let load_data = reg 32 in
   let peek_re = Variable.wire ~default:gnd in
@@ -252,7 +253,7 @@ let create_with
       ; clear = reset |: core_reset.value
       ; memory_clear = reset
       ; start = start.value
-      ; load_we = load_pending.value
+      ; load_we = load_pending.value &: ~:(load_taken.value)
       ; load_addr = load_addr.value
       ; load_data = load_data.value
       ; peek_re = peek_re.value
@@ -262,36 +263,37 @@ let create_with
       ; mem_rdata = dram.mem_rdata
       }
       ~devices:(fun (bus : _ System.Bus.t) ->
-        let at a = bus.addr ==:. a in
-        let uart_data = at uart_base in
-        prog_out_push <== (bus.we &: uart_data);
+        let writes a = bus.we &: (bus.waddr ==:. a)
+        and reads a = bus.re &: (bus.raddr ==:. a) in
+        prog_out_push <== writes uart_base;
         prog_out_data <== sel_bottom bus.wdata 8;
-        prog_in_pop <== (bus.re &: uart_data &: ~:(prog_in.empty));
-        device_exit <== (bus.we &: at test_base);
-        key_pop <== (bus.re &: at keyboard_base &: ~:(keys.empty));
-        audio_we <== (bus.we &: at audio_base);
+        prog_in_pop <== (reads uart_base &: ~:(prog_in.empty));
+        device_exit <== writes test_base;
+        key_pop <== (reads keyboard_base &: ~:(keys.empty));
+        audio_we <== writes audio_base;
         audio_wdata <== bus.wdata;
         Video.Write.Of_signal.assign
           video_write
-          { we = bus.we &: (sel_top bus.addr 4 ==:. video_base lsr 28)
-          ; offset = sel_bottom bus.addr 18
+          { we = bus.we &: (sel_top bus.waddr 4 ==:. video_base lsr 28)
+          ; offset = sel_bottom bus.waddr 18
           ; wdata = bus.wdata
           ; wstrb = bus.wstrb
           };
         device_exit_value <== bus.wdata;
-        let in_clint = sel_top bus.addr 16 ==:. Clint.base lsr 16 in
+        let in_clint a = sel_top a 16 ==:. Clint.base lsr 16 in
         let clint =
           Clint.create
             ~clock:i.clock
             ~clear:reset
             ~tick:tick_now
-            ~we:(bus.we &: in_clint)
-            ~offset:(sel_bottom bus.addr 16)
+            ~we:(bus.we &: in_clint bus.waddr)
+            ~woffset:(sel_bottom bus.waddr 16)
             ~wdata:bus.wdata
+            ~roffset:(sel_bottom bus.raddr 16)
         in
         let dspec = Reg_spec.create ~clock:i.clock () in
-        let clint_read = Signal.reg dspec in_clint in
-        let word = Signal.reg dspec (srl bus.addr 2) in
+        let clint_read = Signal.reg dspec (in_clint bus.raddr) in
+        let word = Signal.reg dspec (srl bus.raddr 2) in
         let input_byte = Signal.reg dspec (uresize prog_in.q 32) in
         let line_status =
           uresize (mux2 prog_out.full (zero 2) (of_int ~width:2 3) @: zero 4 @: ~:(prog_in.empty)) 8
@@ -311,7 +313,7 @@ let create_with
             ; { valid = word ==:. audio_base / 4; value = audio_free }
             ]
         in
-        { System.Response.rdata; stall = gnd; mtime = clint.mtime; mtip = clint.mtip })
+        { System.Response.rdata; mtime = clint.mtime; mtip = clint.mtip })
   in
   let cpu = system.cpu in
   let tx = Uart.Tx.create ~clocks_per_bit spec ~send:send.value ~data:send_data.value in
@@ -326,7 +328,7 @@ let create_with
   let counting = cpu.running &: ~:(exited.value) in
   let perf =
     List.map
-      [ system.busy
+      [ ~:(system.ready) (* memory filling a line *)
       ; cpu.perf_load_use
       ; cpu.perf_redirect
       ; cpu.perf_mop
@@ -343,7 +345,7 @@ let create_with
     | Bram _ -> gnd
     | Cached _ -> vdd
   in
-  let busy = system.busy in
+  let ready = system.ready in
   let load addr value =
     [ load_pending <--. 1; load_addr <-- addr; load_data <-- value ]
   in
@@ -360,7 +362,10 @@ let create_with
         (List.map perf ~f:(fun (event, count) ->
            when_ (counting &: event) [ count <-- count.value +:. 1 ]))
     ; when_ device_exit [ exited <--. 1; exit_value <-- device_exit_value ]
-    ; when_ ~:busy [ load_pending <--. 0 ]
+    ; (* A write for memory: presented until taken, then done if its
+         answer is valid (otherwise presented again). *)
+      load_taken <-- (load_pending.value &: ~:(load_taken.value) &: ready)
+    ; when_ (load_taken.value &: system.host_valid) [ load_pending <--. 0 ]
     ; sm.switch
         [ ( Receive
           , [ idle <-- idle.value +:. 1
@@ -375,7 +380,7 @@ let create_with
                 ]
             ] )
         ; ( Command
-          , [ when_ ~:(load_pending.value |: busy) [ switch
+          , [ when_ ~:(load_pending.value) [ switch
                 command
                 [ char 'D', load (ram_word address) data @ done_
                 ; char 'W', [ csr_start <-- vdd; received <--. 0; sm.set_next Register ]
@@ -468,10 +473,15 @@ let create_with
                     ])
                 ]
             ] )
-        ; (* The read is taken in a cycle memory isn't busy; its answer is
-             there the next cycle memory isn't busy. *)
-          Peek_address, [ peek_re <-- vdd; when_ ~:busy [ sm.set_next Peek_data ] ]
-        ; Peek_data, [ when_ ~:busy (reply ~bytes:4 (le32 system.peek_data)) ]
+        ; (* The read is taken in a cycle memory is ready; its answer comes
+             the next, if valid (otherwise ask again). *)
+          Peek_address, [ peek_re <-- vdd; when_ ready [ sm.set_next Peek_data ] ]
+        ; ( Peek_data
+          , [ if_
+                system.host_valid
+                (reply ~bytes:4 (le32 system.peek_data))
+                [ sm.set_next Peek_address ]
+            ] )
         ; ( Respond
           , [ if_
                 (to_send.value ==:. 0)

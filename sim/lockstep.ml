@@ -107,13 +107,9 @@ let run
   Array.iteri reference.(0).regs ~f:(fun n v ->
     Cyclesim.Memory.of_bits regs ~address:n (Bits.of_int ~width:32 v));
   let get s = Bits.to_int !s in
-  (* The registers as they are before the instruction leaving X: the file,
-     with the write M is making this cycle. *)
-  let read_reg n =
-    if get o.cpu.pending_we = 1 && get o.cpu.pending_rd = n
-    then get o.cpu.pending_value
-    else Bits.to_int (Cyclesim.Memory.to_bits regs ~address:n)
-  in
+  (* The registers as they are before the instruction committing in M: the
+     file holds everything older. *)
+  let read_reg n = Bits.to_int (Cyclesim.Memory.to_bits regs ~address:n) in
   i.start := Bits.vdd;
   cycle ();
   i.start := Bits.gnd;

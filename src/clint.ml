@@ -23,13 +23,15 @@ module O = struct
   [@@deriving hardcaml]
 end
 
-(* [selected]: the access is to the CLINT; [offset]: its byte offset. *)
-let create ~clock ~clear ~tick ~we ~offset ~wdata : _ O.t =
+(* [we]: a write to the CLINT, at byte offset [woffset]; reads are of
+   [roffset]. *)
+let create ~clock ~clear ~tick ~we ~woffset ~wdata ~roffset : _ O.t =
   let spec = Reg_spec.create ~clock ~clear () in
   let open Always in
   let mtime = Variable.reg spec ~width:64 in
   let mtimecmp = Variable.reg (Reg_spec.override spec ~clear_to:(ones 64)) ~width:64 in
-  let at a = offset ==:. a in
+  let at a = woffset ==:. a in
+  let rat a = roffset ==:. a in
   let low v = sel_bottom v 32
   and high v = sel_top v 32 in
   compile
@@ -47,10 +49,10 @@ let create ~clock ~clear ~tick ~we ~offset ~wdata : _ O.t =
   let read =
     priority_select_with_default
       ~default:(zero 32)
-      [ { With_valid.valid = at 0x4000; value = low mtimecmp.value }
-      ; { valid = at 0x4004; value = high mtimecmp.value }
-      ; { valid = at 0xBFF8; value = low mtime.value }
-      ; { valid = at 0xBFFC; value = high mtime.value }
+      [ { With_valid.valid = rat 0x4000; value = low mtimecmp.value }
+      ; { valid = rat 0x4004; value = high mtimecmp.value }
+      ; { valid = rat 0xBFF8; value = low mtime.value }
+      ; { valid = rat 0xBFFC; value = high mtime.value }
       ]
   in
   { O.rdata = reg (Reg_spec.create ~clock ()) read

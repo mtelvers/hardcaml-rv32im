@@ -25,7 +25,7 @@ let run name =
 let%expect_test "hello" =
   run "hello";
   [%expect {|
-    ((Exited (steps 128) (value 21845) (trace_ends_here true)) (t.cycles 179)
+    ((Exited (steps 128) (value 21845) (trace_ends_here true)) (t.cycles 180)
      "output as QEMU's" true)
     Hello, RISC-V!
     |}]
@@ -34,7 +34,7 @@ let%expect_test "hello" =
 let%expect_test "alu: every ALU and M operation over awkward values" =
   run "alu";
   [%expect {|
-    ((Exited (steps 43111) (value 21845) (trace_ends_here true)) (t.cycles 75151)
+    ((Exited (steps 43111) (value 21845) (trace_ends_here true)) (t.cycles 79602)
      "output as QEMU's" true)
     98a69810 2f54dda0 ef6316d1 d1c4884e 5b8201b5 6454a0e2 5a3ad86e cf222c6f 1586b7e7 2599dfaf 10a77dd6 a1ea1183 4331212a a0d520ea
     |}]
@@ -43,7 +43,7 @@ let%expect_test "alu: every ALU and M operation over awkward values" =
 let%expect_test "mem: loads and stores of every width and signedness" =
   run "mem";
   [%expect {|
-    ((Exited (steps 2574) (value 21845) (trace_ends_here true)) (t.cycles 2961)
+    ((Exited (steps 2574) (value 21845) (trace_ends_here true)) (t.cycles 2979)
      "output as QEMU's" true)
     2367e484 d4a9af74
     |}]
@@ -52,7 +52,7 @@ let%expect_test "mem: loads and stores of every width and signedness" =
 let%expect_test "sort: recursion and the stack" =
   run "sort";
   [%expect {|
-    ((Exited (steps 19187) (value 21845) (trace_ends_here true)) (t.cycles 28573)
+    ((Exited (steps 19187) (value 21845) (trace_ends_here true)) (t.cycles 29203)
      "output as QEMU's" true)
     fffffe19 0000000e 000001f1 sorted
     |}]
@@ -121,7 +121,7 @@ let%expect_test "libc_test: picolibc (printf, soft-float, malloc, qsort, setjmp)
   (* Built by test/picolibc/build.sh. *)
   run "libc_test";
   [%expect {|
-    ((Exited (steps 44396) (value 21845) (trace_ends_here true)) (t.cycles 78555)
+    ((Exited (steps 44396) (value 21845) (trace_ends_here true)) (t.cycles 80162)
      "output as QEMU's" true)
     hello from picolibc: -42 42 beef str z     7|7    |00007
     long long: -1234567890123 123456789abc

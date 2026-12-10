@@ -7,13 +7,17 @@
    - [Cached]: a Cache in front of a larger backing memory (the DDR2),
      reached through the [mem_*] port a line at a time.
    The host reads and writes it while the core is stopped ([load_*],
-   [peek_*]); with the cache, only while [busy] is low (a request is taken
-   in a cycle [busy] is low, and a read's answer is on [peek_data] in the
-   next cycle [busy] is low).
+   [peek_*]), as the core does: a request is taken in a cycle [ready] is
+   high, and in the next cycle [host_valid] says whether it was done (a
+   read's answer on [peek_data]); if not, it is asked again.
 
-   A device sees each data access outside memory ([Bus]); it answers a read
-   the next cycle, and may hold the core ([stall]) when it can't take a
-   write yet. *)
+   Block RAM answers the same way as the cache (Cache), always valid: a
+   write takes effect in the cycle after it is taken, unless the core
+   cancels it ([kill]); since that uses the data port, nothing is taken in
+   that cycle ([ready] low).
+
+   Devices see the core's reads (from X: answered the next cycle) and writes
+   (from M) outside memory ([Bus]). *)
 
 open! Base
 open Hardcaml
@@ -57,13 +61,13 @@ module I = struct
   [@@deriving hardcaml]
 end
 
-(* An access to a device. *)
+(* Accesses to devices: each for one cycle. *)
 module Bus = struct
   type 'a t =
-    { re : 'a (* when the core takes the read: for one cycle *)
-    ; we : 'a (* only when the core isn't stalled *)
-    ; write_request : 'a (* the write the core wants, stalled or not *)
-    ; addr : 'a [@bits 32]
+    { re : 'a
+    ; raddr : 'a [@bits 32]
+    ; we : 'a
+    ; waddr : 'a [@bits 32]
     ; wdata : 'a [@bits 32]
     ; wstrb : 'a [@bits 4]
     }
@@ -72,8 +76,7 @@ end
 
 module Response = struct
   type 'a t =
-    { rdata : 'a [@bits 32] (* for the read taken the cycle before *)
-    ; stall : 'a
+    { rdata : 'a [@bits 32] (* for the read the cycle before *)
     ; mtime : 'a [@bits 64] (* the CLINT's timer, for the time CSR *)
     ; mtip : 'a (* its interrupt is pending *)
     }
@@ -84,7 +87,8 @@ module O = struct
   type 'a t =
     { cpu : 'a Cpu.O.t [@rtlprefix "cpu_"]
     ; peek_data : 'a [@bits 32]
-    ; busy : 'a
+    ; ready : 'a (* the host's request is taken now *)
+    ; host_valid : 'a (* the host's request last cycle was done *)
     ; mem_valid : 'a
     ; mem_we : 'a
     ; mem_addr : 'a [@bits 32] (* 8-word lines *)
@@ -149,9 +153,12 @@ let bram ~clock ~words ~imem_word ~data_word ~we ~wdata ~wstrb =
 ;;
 
 let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
-  let imem_q = wire 32
+  let imem_valid = wire 1
+  and imem_q = wire 32
+  and dmem_ready = wire 1
+  and dmem_valid = wire 1
   and dmem_q = wire 32
-  and stall = wire 1
+  and io_q = wire 32
   and mtime = wire 64
   and mtip = wire 1 in
   let cpu =
@@ -159,38 +166,65 @@ let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
       { Cpu.I.clock = i.clock
       ; clear = i.clear
       ; start = i.start
-      ; stall
+      ; imem_valid
       ; imem_q
+      ; dmem_ready
+      ; dmem_valid
       ; dmem_q
+      ; io_q
       ; mtime
       ; mtip
       }
   in
   let word a = uresize (srl (sel_bottom a 31) 2) 32 in
-  let in_ram a = msb a in
   let running = cpu.running in
-  let outside = ~:(in_ram cpu.dmem_addr) in
   (* The data side: the core's, or the host's while the core is stopped. *)
-  let d_re = mux2 running (cpu.dmem_re &: in_ram cpu.dmem_addr) i.peek_re in
-  let d_we = mux2 running (cpu.dmem_write_request &: in_ram cpu.dmem_addr) i.load_we in
+  let d_re = mux2 running cpu.dmem_re i.peek_re in
+  let d_we = mux2 running cpu.dmem_we i.load_we in
   let d_wdata = mux2 running cpu.dmem_wdata i.load_data in
   let d_wstrb = mux2 running cpu.dmem_wstrb (ones 4) in
   let d_word = mux2 running (word cpu.dmem_addr) (mux2 i.load_we i.load_addr i.peek_addr) in
+  let kill = running &: cpu.kill in
   let imem_word = word cpu.imem_addr in
-  let ram_i, ram_d, memory_stall, (mem : _ O.t -> _ O.t) =
+  let spec = Reg_spec.create ~clock:i.clock () in
+  let mem (o : _ O.t) = o in
+  let i_valid, i_q, ready, d_valid, d_q, mem =
     match memory with
     | Bram { words } ->
+      (* The request taken last cycle; a write lands now (port 2's address
+         is the write's this cycle, so nothing else is taken). *)
+      let ready = wire 1 in
+      let taken_r = reg spec (d_re &: ready) in
+      let taken_w = reg spec (d_we &: ready) in
+      let w_word = reg spec d_word in
+      let w_data = reg spec d_wdata in
+      let w_strb = reg spec d_wstrb in
+      ready <== ~:taken_w;
+      let commit = taken_w &: ~:kill in
       let ri, rd =
         bram
           ~clock:i.clock
           ~words
           ~imem_word
-          ~data_word:d_word
-          ~we:(d_we &: ~:stall)
-          ~wdata:d_wdata
-          ~wstrb:d_wstrb
+          ~data_word:(mux2 taken_w w_word d_word)
+          ~we:commit
+          ~wdata:w_data
+          ~wstrb:w_strb
       in
-      ri, rd, gnd, Fn.id
+      (* A fetch of the word being written now sees the write. *)
+      let merged =
+        concat_lsb
+          (List.init 4 ~f:(fun n ->
+             mux2 w_strb.:(n) w_data.:[(8 * n) + 7, 8 * n] rd.:[(8 * n) + 7, 8 * n]))
+      in
+      let fwd_i = reg spec (commit &: cpu.imem_re &: (imem_word ==: w_word)) in
+      let fwd_data = reg spec merged in
+      ( reg spec cpu.imem_re
+      , mux2 fwd_i fwd_data ri
+      , ready
+      , taken_r |: taken_w
+      , rd
+      , mem )
     | Cached { index_bits; addr_bits } ->
       let cache =
         Cache.create
@@ -198,7 +232,7 @@ let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
           ~index_bits
           { Cache.I.clock = i.clock
           ; clear = i.memory_clear
-          ; freeze = stall
+          ; kill
           ; i_re = cpu.imem_re
           ; i_addr = imem_word
           ; d_re
@@ -211,10 +245,12 @@ let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
           ; mem_rdata = i.mem_rdata
           }
       in
-      ( cache.i_q
+      ( cache.i_valid
+      , cache.i_q
+      , cache.ready
+      , cache.d_valid
       , cache.d_q
-      , cache.stall
-      , fun o ->
+      , fun (o : _ O.t) ->
           { o with
             mem_valid = cache.mem_valid
           ; mem_we = cache.mem_we
@@ -226,31 +262,28 @@ let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
           } )
   in
   let bus =
-    { Bus.re = cpu.dmem_re &: outside &: ~:stall
-    ; we = cpu.dmem_we &: outside
-    ; write_request = cpu.dmem_write_request &: outside
-    ; addr = cpu.dmem_addr
-    ; wdata = cpu.dmem_wdata
-    ; wstrb = cpu.dmem_wstrb
+    { Bus.re = cpu.io_re
+    ; raddr = cpu.io_raddr
+    ; we = cpu.io_we
+    ; waddr = cpu.io_waddr
+    ; wdata = cpu.io_wdata
+    ; wstrb = cpu.io_wstrb
     }
   in
   let (response : _ Response.t) = devices bus in
-  stall <== (memory_stall |: response.stall);
+  imem_valid <== i_valid;
+  imem_q <== i_q;
+  dmem_ready <== ready;
+  dmem_valid <== d_valid;
+  dmem_q <== d_q;
+  io_q <== response.rdata;
   mtime <== response.mtime;
   mtip <== response.mtip;
-  (* A device's answer is there the cycle after the read is taken; keep it
-     in case the core is held then. *)
-  let spec = Reg_spec.create ~clock:i.clock () in
-  let device_read = reg spec ~enable:~:stall (cpu.dmem_re &: outside) in
-  let just_taken = reg spec bus.re in
-  let device_data = reg spec ~enable:just_taken response.rdata in
-  imem_q <== ram_i;
-  dmem_q
-  <== mux2 device_read (mux2 just_taken response.rdata device_data) ram_d;
   ( mem
       { O.cpu
-      ; peek_data = ram_d
-      ; busy = memory_stall
+      ; peek_data = d_q
+      ; ready
+      ; host_valid = d_valid
       ; mem_valid = gnd
       ; mem_we = gnd
       ; mem_addr = zero 32
@@ -283,18 +316,19 @@ module Qemu_devices = struct
 
   let create ~clock ~clear (bus : _ Bus.t) : _ Response.t * _ O.t =
     let spec = Reg_spec.create ~clock () in
-    let word = reg spec (srl bus.addr 2) in
-    let in_clint = sel_top bus.addr 16 ==:. Clint.base lsr 16 in
+    let word = reg spec (srl bus.raddr 2) in
+    let in_clint a = sel_top a 16 ==:. Clint.base lsr 16 in
     let clint =
       Clint.create
         ~clock
         ~clear
         ~tick:vdd
-        ~we:(bus.we &: in_clint)
-        ~offset:(sel_bottom bus.addr 16)
+        ~we:(bus.we &: in_clint bus.waddr)
+        ~woffset:(sel_bottom bus.waddr 16)
         ~wdata:bus.wdata
+        ~roffset:(sel_bottom bus.raddr 16)
     in
-    let clint_read = reg spec in_clint in
+    let clint_read = reg spec (in_clint bus.raddr) in
     (* 16550 LSR (offset 5, byte lane 1 of the word at 0x10000004): THR empty
        and transmitter idle. *)
     let rdata =
@@ -303,8 +337,8 @@ module Qemu_devices = struct
         clint.rdata
         (mux2 (word ==:. (uart_base + 4) / 4) (of_int ~width:32 0x6000) (zero 32))
     in
-    let write a = bus.we &: (bus.addr ==:. a) in
-    ( { Response.rdata; stall = gnd; mtime = clint.mtime; mtip = clint.mtip }
+    let write a = bus.we &: (bus.waddr ==:. a) in
+    ( { Response.rdata; mtime = clint.mtime; mtip = clint.mtip }
     , { O.uart_valid = write uart_base
       ; uart_data = sel_bottom bus.wdata 8
       ; exit_valid = write test_base
