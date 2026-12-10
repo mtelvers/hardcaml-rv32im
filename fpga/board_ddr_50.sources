@@ -1,2 +1,0 @@
-fpga/board_ddr_top.v
-ddr/build/gateware/litedram_core.v

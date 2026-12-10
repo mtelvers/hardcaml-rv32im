@@ -18,10 +18,13 @@ Doom: the shareware version, from DDR2, at 33 frames per second (its own limit i
   jumps, loads and stores, and access faults; the machine timer interrupt
   (a CLINT at the usual address).
 
-It is a four-stage pipeline (fetch, decode, execute, memory) with
-forwarding: a taken branch or jump costs one cycle, a load used by the next
-instruction one more, multiplication two cycles and division 34. Memory is
-behind a request interface that can stall the whole pipeline.
+It is a four-stage pipeline (fetch, decode, execute, memory and commit)
+with forwarding: a taken branch or jump costs one cycle, a load used by the
+next instruction one more, multiplication two cycles and division 34.
+Nothing stalls the whole pipeline: a fetch that misses is a bubble, and a
+load or store that misses is replayed (everything younger cancelled, the
+instruction run again once its line is in), with whatever holds or cancels
+a stage coming straight from a register.
 
 Not implemented (all optional): supervisor and user modes, PMP, compressed
 instructions, misaligned accesses in hardware (they trap), external and
@@ -107,18 +110,21 @@ runs programs on a board attached to another machine:
 
 The design also builds with [openXC7](https://github.com/openXC7) (Yosys,
 nextpnr-xilinx, Project X-Ray) instead of Vivado: `fpga/openxc7.sh board`
-(block RAM) or `fpga/openxc7.sh board_ddr_50` (DDR2), in two to four
-minutes. Both pass the same 172 of 174 tests on the board as the Vivado
-builds, and Doom's timedemo runs at **22.2 fps** from DDR2. Differences:
+(block RAM) or `fpga/openxc7.sh board_ddr` (DDR2), in two to four minutes,
+at the same 75 MHz. On the board it passes the same 172 of 174 tests as the
+Vivado build, and Doom's timedemo runs at **32.7 fps** (Vivado's: 32.8).
+Two things nextpnr doesn't do are done by the script:
 
-- the core runs at **50 MHz** on its own clock, crossing to the DDR2
-  controller's 75 MHz: nextpnr doesn't replicate the core's high-fanout
-  stall net the way Vivado does, and estimates 61 MHz;
 - Project X-Ray has no SSTL18 (DDR2's I/O standard), so the DDR2 pins are
   configured as SSTL15, whose inputs are the same comparator against the
   reference voltage, in a bank still at 1.8 V;
 - nextpnr ignores `INTERNAL_VREF`, so `fpga/internal_vref.py` adds the
   bank's 0.9 V reference to the bitstream directly.
+
+The core is built for this: nothing holds or cancels the pipeline but
+registers (see [`src/cpu.ml`](src/cpu.ml)). An earlier version froze the
+whole pipeline on a cache miss with a signal from the tag comparison;
+Vivado coped by replicating that net, nextpnr doesn't, and it made 61 MHz.
 
 ## Licences
 
