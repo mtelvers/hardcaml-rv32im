@@ -115,6 +115,12 @@ let create (i : _ I.t) : _ O.t =
   let ir_x = reg 32 in
   let rs1v_x = reg 32 in
   let rs2v_x = reg 32 in
+  (* Decided as the instruction comes into X, from the one going into M
+     (keeping comparisons off X's paths): forward M's value to rs1/rs2, or
+     wait a cycle for M's load. *)
+  let fwd1_x = reg 1 in
+  let fwd2_x = reg 1 in
+  let load_use_x = reg 1 in
   let mstate = reg 2 in
   let product = reg 64 in
   let div_n = reg 32
@@ -150,8 +156,6 @@ let create (i : _ I.t) : _ O.t =
   let m_writes = running.value &: m_valid.value &: m_we.value &: (m_rd.value <>:. 0) in
   (* Into D's register read: anything M writes. *)
   let from_m r v = mux2 (m_writes &: (m_rd.value ==: r)) m_result v in
-  (* Into X: what X computed, not loaded data (see the top). *)
-  let from_m_alu r v = mux2 (m_writes &: ~:(m_load.value) &: (m_rd.value ==: r)) m_value.value v in
   (* The register file: two asynchronous read ports (distributed RAM), read
      in D at the arriving instruction's fields; one write port, from M. *)
   let rs1_of x = x.:[19, 15]
@@ -186,15 +190,10 @@ let create (i : _ I.t) : _ O.t =
   let imm_b = sresize (x.:[31, 31] @: x.:[7, 7] @: x.:[30, 25] @: x.:[11, 8] @: gnd) 32 in
   let imm_u = x.:[31, 12] @: zero 12 in
   let imm_j = sresize (x.:[31, 31] @: x.:[19, 12] @: x.:[20, 20] @: x.:[30, 21] @: gnd) 32 in
-  let a = from_m_alu (rs1_of x) rs1v_x.value
-  and b = from_m_alu (rs2_of x) rs2v_x.value in
+  let a = mux2 fwd1_x.value m_value.value rs1v_x.value
+  and b = mux2 fwd2_x.value m_value.value rs2v_x.value in
   (* Waiting for a load in M. *)
-  let load_use =
-    x_valid.value
-    &: m_writes
-    &: m_load.value
-    &: ((m_rd.value ==: rs1_of x) |: (m_rd.value ==: rs2_of x))
-  in
+  let load_use = x_valid.value &: load_use_x.value in
   let is op = opcode ==:. op in
   let is_lui = is Op.lui
   and is_auipc = is Op.auipc
@@ -396,7 +395,7 @@ let create (i : _ I.t) : _ O.t =
                    ; pc_d <-- target
                    ; x_valid <--. 0
                    ]
-              @@ elif hold []
+              @@ elif hold [ fwd1_x <--. 0; fwd2_x <--. 0; load_use_x <--. 0 ]
               @@ [ pc_f <-- pc_f.value +:. 4
                  ; d_valid <--. 1
                  ; pc_d <-- pc_f.value
@@ -405,6 +404,16 @@ let create (i : _ I.t) : _ O.t =
                  ; ir_x <-- i.imem_q
                  ; rs1v_x <-- d_rs1
                  ; rs2v_x <-- d_rs2
+                 ; (let into_m r =
+                      leaves &: x_we &: (x.:[11, 7] <>:. 0) &: (x.:[11, 7] ==: r)
+                    in
+                    let r1 = into_m (rs1_of i.imem_q)
+                    and r2 = into_m (rs2_of i.imem_q) in
+                    proc
+                      [ fwd1_x <-- (r1 &: ~:is_load)
+                      ; fwd2_x <-- (r2 &: ~:is_load)
+                      ; load_use_x <-- (is_load &: (r1 |: r2))
+                      ])
                  ]
             ]
         ]
