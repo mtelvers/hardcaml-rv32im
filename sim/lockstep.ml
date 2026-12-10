@@ -54,11 +54,18 @@ let run
   ?(backing_words = 1 lsl 20)
   ?(latency = fun () -> 0)
   ~elf
-  ~trace
+  ?trace
   ()
   =
   let elf = Elf.read elf in
-  let reference = Qemu_trace.read trace in
+  (* With no trace (self-checking programs): from zeroed registers, comparing
+     nothing. *)
+  let lockstep = lockstep && Option.is_some trace in
+  let reference =
+    match trace with
+    | Some trace -> Qemu_trace.read trace
+    | None -> [| { Qemu_trace.pc = System.ram_base; regs = Array.create ~len:32 0 } |]
+  in
   if Array.is_empty reference then failwith "the trace never reaches 0x80000000";
   let sim = Sim.create ~config:Cyclesim.Config.trace_all (Qemu_system.create ~memory) in
   let i = Cyclesim.inputs sim
@@ -125,6 +132,36 @@ let run
             (Mismatch
                { step; pc; what = "x" ^ Int.to_string n ^ "/" ^ reg_names.(n); expected = r.regs.(n); got = v }))
   in
+  (* The program's words, to see what QEMU was executing. *)
+  let word_at =
+    let words = Hashtbl.create (module Int) in
+    List.iter elf.segments ~f:(fun { addr; data } ->
+      String.iteri data ~f:(fun k c ->
+        let a = addr + k in
+        let w = Hashtbl.find words (a / 4) |> Option.value ~default:0 in
+        Hashtbl.set words ~key:(a / 4) ~data:(w lor (Char.to_int c lsl (8 * (a % 4))))));
+    fun a -> Hashtbl.find words (a / 4)
+  in
+  (* QEMU (with no supervisor mode) still has medeleg and mideleg, which the
+     specification says shouldn't exist, and this core traps (as Sail does).
+     Where QEMU goes through such accesses and this core trapped past them,
+     skip QEMU's steps up to where this core went. *)
+  let qemu_only_csr pc =
+    match word_at pc with
+    | Some w ->
+      w land 0x7F = 0x73
+      && (w lsr 12) land 7 <> 0
+      && (let csr = w lsr 20 in
+          csr = 0x302 || csr = 0x303)
+    | None -> false
+  in
+  let rec skip_qemu_only steps ~to_pc =
+    if steps < Array.length reference && reference.(steps).pc = to_pc
+    then Some steps
+    else if steps < Array.length reference && qemu_only_csr reference.(steps).pc
+    then skip_qemu_only (steps + 1) ~to_pc
+    else None
+  in
   let rec loop ~cycles ~steps =
     (* An instruction starting this cycle is checked first: it may be the
        store that exits. *)
@@ -136,6 +173,11 @@ let run
         if steps >= Array.length reference
         then Error (Ran_off_end_of_trace { steps })
         else (
+          let steps =
+            if reference.(steps).pc <> get o.cpu.pc && qemu_only_csr reference.(steps).pc
+            then Option.value (skip_qemu_only steps ~to_pc:(get o.cpu.pc)) ~default:steps
+            else steps
+          in
           match check steps reference.(steps) with
           | Some failure -> Error failure
           | None -> Ok (steps + 1))

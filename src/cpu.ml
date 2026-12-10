@@ -98,9 +98,16 @@ module Cause = struct
   let illegal = 2
   let breakpoint = 3
   let misaligned_load = 4
+  let load_fault = 5
   let misaligned_store = 6
+  let store_fault = 7
   let ecall = 11
+  let timer_interrupt = 0x8000_0007
 end
+
+(* Data accesses here fault: nothing is mapped in the low 1 MiB (QEMU virt's
+   test device is at its top, 0x100000). *)
+let unmapped addr = addr <:. 0x10_0000
 
 (* Multiply/divide in X. *)
 module Mstate = struct
@@ -148,7 +155,7 @@ let create (i : _ I.t) : _ O.t =
   (* Machine-mode CSRs (see the CSR table below). *)
   let st_mie = reg 1 (* mstatus.MIE *)
   and st_mpie = reg 1 (* mstatus.MPIE *) in
-  let ie = reg 3 (* mie: MEIE, MTIE, MSIE *) in
+  let mtie = reg 1 (* mie.MTIE: the only interrupt *) in
   let mtvec = reg 32 in
   let mscratch = reg 32 in
   let mepc = reg 32 in
@@ -256,8 +263,7 @@ let create (i : _ I.t) : _ O.t =
   let csr_table =
     [ at 0x300, concat_msb [ zero 19; of_int ~width:2 3; zero 3; st_mpie.value; zero 3; st_mie.value; zero 3 ]
     ; at 0x301, of_int ~width:32 0x4000_1100 (* misa: RV32, I, M *)
-    ; at 0x302 |: at 0x303, zero 32 (* medeleg, mideleg: nothing to delegate to *)
-    ; at 0x304, concat_msb [ zero 20; ie.value.:(2); zero 3; ie.value.:(1); zero 3; ie.value.:(0); zero 3 ]
+    ; at 0x304, concat_msb [ zero 24; mtie.value; zero 7 ]
     ; at 0x305, mtvec.value
     ; at 0x310, zero 32 (* mstatush *)
     ; at 0x320, zero 32 (* mcountinhibit *)
@@ -355,12 +361,24 @@ let create (i : _ I.t) : _ O.t =
       , zero 32 (* the target: filled in below *) )
     ; is_load &: misaligned load_low ~funct3, Cause.misaligned_load, a +: imm_i
     ; is_store &: misaligned store_low ~funct3, Cause.misaligned_store, a +: imm_s
+    ; is_load &: unmapped (a +: imm_i), Cause.load_fault, a +: imm_i
+    ; is_store &: unmapped (a +: imm_s), Cause.store_fault, a +: imm_s
     ]
   in
   let excepts = List.reduce_exn ~f:( |: ) (List.map exceptions ~f:(fun (c, _, _) -> c)) in
   let ready = running.value &: x_valid.value &: complete in
-  let trap = ready &: excepts in
-  let leaves = ready &: ~:excepts in
+  (* The timer interrupt, taken at the instruction in X before it runs (or
+     before a multiply or divide starts). *)
+  let interrupt =
+    running.value
+    &: x_valid.value
+    &: st_mie.value
+    &: mtie.value
+    &: i.mtip
+    &: (~:is_mop |: (mstate.value ==:. Mstate.first))
+  in
+  let trap = interrupt |: (ready &: excepts) in
+  let leaves = ready &: ~:excepts &: ~:interrupt in
   (* With no trap handler yet (mtvec still 0), stop instead. *)
   let bad = trap &: (mtvec.value ==:. 0) in
   (* Results. *)
@@ -408,10 +426,13 @@ let create (i : _ I.t) : _ O.t =
       ; { valid = is_branch; value = pc +: imm_b }
       ]
   in
-  (* Traps go to mtvec's base (exceptions, in either mode). *)
-  let target =
-    mux2 trap (mtvec.value &: of_int ~width:32 (lnot 3)) (mux2 is_mret mepc.value jump_target)
+  (* Traps go to mtvec's base: exceptions in either mode, and interrupts in
+     direct mode; vectored, an interrupt goes to base + 4 x cause. *)
+  let mtvec_base = mtvec.value &: of_int ~width:32 (lnot 3) in
+  let trap_target =
+    mux2 (interrupt &: lsb mtvec.value) (mtvec_base +:. (4 * 7)) mtvec_base
   in
+  let target = mux2 trap trap_target (mux2 is_mret mepc.value jump_target) in
   let cause, tval =
     let pick f =
       priority_select_with_default
@@ -419,8 +440,14 @@ let create (i : _ I.t) : _ O.t =
         (List.map exceptions ~f:(fun (c, cause, tval) ->
            { With_valid.valid = c; value = f cause tval }))
     in
-    ( pick (fun cause _ -> of_int ~width:32 cause)
-    , pick (fun cause tval -> if cause = Cause.misaligned_fetch then jump_target else tval) )
+    ( mux2
+        interrupt
+        (of_int ~width:32 Cause.timer_interrupt)
+        (pick (fun cause _ -> of_int ~width:32 cause))
+    , mux2
+        interrupt
+        (zero 32)
+        (pick (fun cause tval -> if cause = Cause.misaligned_fetch then jump_target else tval)) )
   in
   (* Loads and stores. *)
   let load_addr = a +: imm_i in
@@ -468,8 +495,7 @@ let create (i : _ I.t) : _ O.t =
                     csr_addr
                     [ ( of_int ~width:12 0x300
                       , [ st_mie <-- csr_new.:(3); st_mpie <-- csr_new.:(7) ] )
-                    ; ( of_int ~width:12 0x304
-                      , [ ie <-- csr_new.:(11) @: csr_new.:(7) @: csr_new.:(3) ] )
+                    ; of_int ~width:12 0x304, [ mtie <-- csr_new.:(7) ]
                     ; ( of_int ~width:12 0x305
                       , (* Modes 2 and 3 are reserved: such writes are ignored. *)
                         [ when_ (~:(csr_new.:(1))) [ mtvec <-- csr_new ] ] )
@@ -510,9 +536,10 @@ let create (i : _ I.t) : _ O.t =
                 [ rs1v_x <-- from_m (rs1_of x) rs1v_x.value
                 ; rs2v_x <-- from_m (rs2_of x) rs2v_x.value
                 ]
-            ; (* Multiply/divide (not while waiting for a load). *)
+            ; (* Multiply/divide (not while waiting for a load, nor if
+                 interrupted before starting). *)
               when_
-                (x_valid.value &: is_mop &: ~:load_use)
+                (x_valid.value &: is_mop &: ~:load_use &: ~:interrupt)
                 [ switch
                     mstate.value
                     [ ( of_int ~width:2 Mstate.first
@@ -604,7 +631,7 @@ let create (i : _ I.t) : _ O.t =
   ; running = running.value
   ; halted = halted.value
   ; illegal = illegal.value
-  ; at_instruction = running.value &: x_valid.value &: complete &: enable
+  ; at_instruction = running.value &: x_valid.value &: complete &: ~:interrupt &: enable
   ; pc
   ; instruction = x
   ; pending_we = m_writes

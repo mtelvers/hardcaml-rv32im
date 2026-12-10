@@ -15,7 +15,7 @@ let create ~memory (i : _ System.I.t) : _ O.t =
   let devices_o = ref None in
   let system, _bus =
     System.create ~memory i ~devices:(fun bus ->
-      let response, o = System.Qemu_devices.create ~clock:i.clock bus in
+      let response, o = System.Qemu_devices.create ~clock:i.clock ~clear:i.clear bus in
       devices_o := Some o;
       response)
   in

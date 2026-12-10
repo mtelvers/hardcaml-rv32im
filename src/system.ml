@@ -53,8 +53,6 @@ module I = struct
     ; mem_ready : 'a
     ; mem_rvalid : 'a
     ; mem_rdata : 'a [@bits 256]
-    ; mtime : 'a [@bits 64] (* the timer, for the time CSR *)
-    ; mtip : 'a (* the timer interrupt is pending *)
     }
   [@@deriving hardcaml]
 end
@@ -76,6 +74,8 @@ module Response = struct
   type 'a t =
     { rdata : 'a [@bits 32] (* for the read taken the cycle before *)
     ; stall : 'a
+    ; mtime : 'a [@bits 64] (* the CLINT's timer, for the time CSR *)
+    ; mtip : 'a (* its interrupt is pending *)
     }
   [@@deriving hardcaml]
 end
@@ -151,7 +151,9 @@ let bram ~clock ~words ~imem_word ~data_word ~we ~wdata ~wstrb =
 let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
   let imem_q = wire 32
   and dmem_q = wire 32
-  and stall = wire 1 in
+  and stall = wire 1
+  and mtime = wire 64
+  and mtip = wire 1 in
   let cpu =
     Cpu.create
       { Cpu.I.clock = i.clock
@@ -160,8 +162,8 @@ let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
       ; stall
       ; imem_q
       ; dmem_q
-      ; mtime = i.mtime
-      ; mtip = i.mtip
+      ; mtime
+      ; mtip
       }
   in
   let word a = uresize (srl (sel_bottom a 31) 2) 32 in
@@ -234,6 +236,8 @@ let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
   in
   let (response : _ Response.t) = devices bus in
   stall <== (memory_stall |: response.stall);
+  mtime <== response.mtime;
+  mtip <== response.mtip;
   (* A device's answer is there the cycle after the read is taken; keep it
      in case the core is held then. *)
   let spec = Reg_spec.create ~clock:i.clock () in
@@ -261,8 +265,8 @@ let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
 (* QEMU virt's devices, for running the same programs as under
    qemu-system-riscv32 -M virt: a 16550 UART at 0x10000000 (a write to its
    first register sends a byte; its line status register, 0x10000005, always
-   says ready) and the test device at 0x100000 (a write ends the program).
-   Never stalls. *)
+   says ready), the test device at 0x100000 (a write ends the program) and
+   the CLINT (its mtime counting every cycle). Never stalls. *)
 module Qemu_devices = struct
   let uart_base = 0x1000_0000
   let test_base = 0x0010_0000
@@ -277,14 +281,30 @@ module Qemu_devices = struct
     [@@deriving hardcaml]
   end
 
-  let create ~clock (bus : _ Bus.t) : _ Response.t * _ O.t =
+  let create ~clock ~clear (bus : _ Bus.t) : _ Response.t * _ O.t =
     let spec = Reg_spec.create ~clock () in
     let word = reg spec (srl bus.addr 2) in
+    let in_clint = sel_top bus.addr 16 ==:. Clint.base lsr 16 in
+    let clint =
+      Clint.create
+        ~clock
+        ~clear
+        ~tick:vdd
+        ~we:(bus.we &: in_clint)
+        ~offset:(sel_bottom bus.addr 16)
+        ~wdata:bus.wdata
+    in
+    let clint_read = reg spec in_clint in
     (* 16550 LSR (offset 5, byte lane 1 of the word at 0x10000004): THR empty
        and transmitter idle. *)
-    let rdata = mux2 (word ==:. (uart_base + 4) / 4) (of_int ~width:32 0x6000) (zero 32) in
+    let rdata =
+      mux2
+        clint_read
+        clint.rdata
+        (mux2 (word ==:. (uart_base + 4) / 4) (of_int ~width:32 0x6000) (zero 32))
+    in
     let write a = bus.we &: (bus.addr ==:. a) in
-    ( { Response.rdata; stall = gnd }
+    ( { Response.rdata; stall = gnd; mtime = clint.mtime; mtip = clint.mtip }
     , { O.uart_valid = write uart_base
       ; uart_data = sel_bottom bus.wdata 8
       ; exit_valid = write test_base

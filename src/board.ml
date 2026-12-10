@@ -41,7 +41,8 @@
      (0x10000005) says whether there's input (bit 0) and room for output
      (bits 5, 6);
    - the test device at 0x100000: writing it stops the program;
-   - a 64-bit timer at 0x0200BFF8 (CLINT's mtime), counting at 10 MHz;
+   - the CLINT at 0x02000000 (see Clint): mtime counting at 10 MHz, and
+     mtimecmp for the timer interrupt;
    - video at 0x40000000: a 320x200 framebuffer, palette and frame count
      (see Video);
    - the keyboard at 0x40030000: reading it takes the next byte the
@@ -109,7 +110,6 @@ end
 
 let uart_base = 0x1000_0000
 let test_base = 0x0010_0000
-let mtime_base = 0x0200_BFF8
 let video_base = 0x4000_0000
 let keyboard_base = 0x4003_0000
 let audio_base = 0x4004_0000
@@ -223,7 +223,7 @@ let create_with
   (* The timer: 10 MHz, from a prescaler. *)
   (* 10 ticks per [clock_mhz] cycles. *)
   let tick = Variable.reg spec ~width:(Int.ceil_log2 (clock_mhz + 10)) in
-  let mtime = Variable.reg spec ~width:64 in
+  let tick_now = tick.value +:. 10 >=:. clock_mhz in
   (* RAM addresses: byte address -> word index. *)
   let ram_word a = srl (a -: of_int ~width:32 System.ram_base) 2 in
   let video_write = Video.Write.Of_signal.wires () in
@@ -260,8 +260,6 @@ let create_with
       ; mem_ready = dram.mem_ready
       ; mem_rvalid = dram.mem_rvalid
       ; mem_rdata = dram.mem_rdata
-      ; mtime = mtime.value
-      ; mtip = gnd
       }
       ~devices:(fun (bus : _ System.Bus.t) ->
         let at a = bus.addr ==:. a in
@@ -281,41 +279,39 @@ let create_with
           ; wstrb = bus.wstrb
           };
         device_exit_value <== bus.wdata;
+        let in_clint = sel_top bus.addr 16 ==:. Clint.base lsr 16 in
+        let clint =
+          Clint.create
+            ~clock:i.clock
+            ~clear:reset
+            ~tick:tick_now
+            ~we:(bus.we &: in_clint)
+            ~offset:(sel_bottom bus.addr 16)
+            ~wdata:bus.wdata
+        in
         let dspec = Reg_spec.create ~clock:i.clock () in
+        let clint_read = Signal.reg dspec in_clint in
         let word = Signal.reg dspec (srl bus.addr 2) in
         let input_byte = Signal.reg dspec (uresize prog_in.q 32) in
         let line_status =
           uresize (mux2 prog_out.full (zero 2) (of_int ~width:2 3) @: zero 4 @: ~:(prog_in.empty)) 8
         in
         let line_status = Signal.reg dspec (sll (uresize line_status 32) 8) in
-        let mtime_v = Signal.reg dspec mtime.value in
         let frame = Signal.reg dspec video.frame in
         let key = Signal.reg dspec (uresize (~:(keys.empty) @: keys.q) 32) in
         let audio_free = Signal.reg dspec audio.free in
         let rdata =
-          mux2
-            (word ==:. uart_base / 4)
-            input_byte
-            (mux2
-               (word ==:. (uart_base + 4) / 4)
-               line_status
-               (mux2
-                  (word ==:. mtime_base / 4)
-                  (sel_bottom mtime_v 32)
-                  (mux2
-                     (word ==:. (mtime_base + 4) / 4)
-                     (sel_top mtime_v 32)
-                     (mux2
-                        (word ==:. (video_base + Video.frame_offset) / 4)
-                        frame
-                        (mux2
-                           (word ==:. keyboard_base / 4)
-                           key
-                           (mux2 (word ==:. audio_base / 4) audio_free (zero 32)))))))
+          priority_select_with_default
+            ~default:(zero 32)
+            [ { With_valid.valid = clint_read; value = clint.rdata }
+            ; { valid = word ==:. uart_base / 4; value = input_byte }
+            ; { valid = word ==:. (uart_base + 4) / 4; value = line_status }
+            ; { valid = word ==:. (video_base + Video.frame_offset) / 4; value = frame }
+            ; { valid = word ==:. keyboard_base / 4; value = key }
+            ; { valid = word ==:. audio_base / 4; value = audio_free }
+            ]
         in
-        { System.Response.rdata
-        ; stall = gnd
-        })
+        { System.Response.rdata; stall = gnd; mtime = clint.mtime; mtip = clint.mtip })
   in
   let cpu = system.cpu in
   let tx = Uart.Tx.create ~clocks_per_bit spec ~send:send.value ~data:send_data.value in
@@ -354,8 +350,8 @@ let create_with
   compile
     [ (* The timer and the counters. *)
       if_
-        (tick.value +:. 10 >=:. clock_mhz)
-        [ tick <-- tick.value +:. 10 -:. clock_mhz; mtime <-- mtime.value +:. 1 ]
+        tick_now
+        [ tick <-- tick.value +:. 10 -:. clock_mhz ]
         [ tick <-- tick.value +:. 10 ]
     ; (* Not after the exit, while the program spins and its output drains. *)
       when_ (cpu.running &: ~:(exited.value)) [ cycles <-- cycles.value +:. 1 ]
