@@ -47,7 +47,9 @@
    - the keyboard at 0x40030000: reading it takes the next byte the
      keyboard sent (PS/2 scan code set 2: a key's code when pressed, 0xF0
      then its code when released, 0xE0 before extended keys) as 0x100 |
-     byte, or 0 if there's none. Up to 64 are kept.
+     byte, or 0 if there's none. Up to 64 are kept;
+   - sound at 0x40040000: write two 16-bit samples, read the room left
+     (see Audio), played at 11025 Hz.
 
    LEDs: 0 running, 1 halted, 2 illegal instruction, 3 exited. The 7-segment
    display shows the instructions executed, in hex. *)
@@ -110,6 +112,7 @@ let test_base = 0x0010_0000
 let mtime_base = 0x0200_BFF8
 let video_base = 0x4000_0000
 let keyboard_base = 0x4003_0000
+let audio_base = 0x4004_0000
 (* The DDR2 side (Board_ddr), or nothing (block RAM). *)
 module To_dram = struct
   type 'a t =
@@ -157,7 +160,7 @@ let create_with
   ?(dram = no_dram)
   ?(clock_mhz = 50)
   (i : _ I.t)
-  : _ O.t * _ * _ To_dram.t
+  : _ O.t * _ * _ To_dram.t * _
   =
   let open Always in
   (* The reset button (and, on the FPGA, the MMCM's LOCKED) synchronised. *)
@@ -228,6 +231,16 @@ let create_with
     Video.create ~cycles_per_pixel:(clock_mhz / 25) ~clock:i.clock ~clear:reset video_write
   in
   let keyboard = Ps2.create spec ~ps2_clk:i.ps2_clk ~ps2_data:i.ps2_data in
+  let audio_we = wire 1
+  and audio_wdata = wire 32 in
+  let audio =
+    Audio.create
+      ~cycles_per_sample:((clock_mhz * 1_000_000 + 5512) / 11025)
+      ~clock:i.clock
+      ~clear:reset
+      ~we:audio_we
+      ~wdata:audio_wdata
+  in
   let key_pop = wire 1 in
   let keys = fifo ~capacity:64 ~wr:keyboard.valid ~d:keyboard.data ~rd:key_pop in
   let device_exit = wire 1
@@ -256,6 +269,8 @@ let create_with
         prog_in_pop <== (bus.re &: uart_data &: ~:(prog_in.empty));
         device_exit <== (bus.we &: at test_base);
         key_pop <== (bus.re &: at keyboard_base &: ~:(keys.empty));
+        audio_we <== (bus.we &: at audio_base);
+        audio_wdata <== bus.wdata;
         Video.Write.Of_signal.assign
           video_write
           { we = bus.we &: (sel_top bus.addr 4 ==:. video_base lsr 28)
@@ -274,6 +289,7 @@ let create_with
         let mtime_v = Signal.reg dspec mtime.value in
         let frame = Signal.reg dspec video.frame in
         let key = Signal.reg dspec (uresize (~:(keys.empty) @: keys.q) 32) in
+        let audio_free = Signal.reg dspec audio.free in
         let rdata =
           mux2
             (word ==:. uart_base / 4)
@@ -290,7 +306,10 @@ let create_with
                      (mux2
                         (word ==:. (video_base + Video.frame_offset) / 4)
                         frame
-                        (mux2 (word ==:. keyboard_base / 4) key (zero 32))))))
+                        (mux2
+                           (word ==:. keyboard_base / 4)
+                           key
+                           (mux2 (word ==:. audio_base / 4) audio_free (zero 32)))))))
         in
         { System.Response.rdata
         ; stall = gnd
@@ -564,10 +583,11 @@ let create_with
     ; csr_addr = address
     ; csr_wdata = data
     }
+  , audio.pwm
 ;;
 
 let create ?clocks_per_bit ?timeout ?clock_mhz i =
-  let o, _, _ = create_with ?clocks_per_bit ?timeout ?clock_mhz i in
+  let o, _, _, _ = create_with ?clocks_per_bit ?timeout ?clock_mhz i in
   o
 ;;
 
@@ -581,7 +601,7 @@ module With_pixel = struct
   [@@deriving hardcaml]
 
   let create ?clocks_per_bit i =
-    let board, pixel, _ = create_with ?clocks_per_bit i in
+    let board, pixel, _, _ = create_with ?clocks_per_bit i in
     { board; pixel }
   ;;
 end

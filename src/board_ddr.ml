@@ -34,6 +34,9 @@ end
 module O = struct
   type 'a t =
     { board : 'a Board.O.t
+    ; aud_pwm_level : 'a
+      (* fpga/board_ddr_top.v: high lets AUD_PWM float, low pulls it low *)
+    ; aud_sd : 'a [@rtlname "AUD_SD"] (* the amplifier on *)
     ; cmd_valid : 'a
     ; cmd_we : 'a
     ; cmd_addr : 'a [@bits 24]
@@ -63,7 +66,7 @@ let create (i : _ I.t) : _ O.t =
     reg free (reg free ~:running)
   in
   let from_dram = Board.From_dram.Of_signal.wires () in
-  let board, _pixel, to_dram =
+  let board, _pixel, to_dram, aud_pwm_level =
     Board.create_with
       ~clock_mhz:75
       ~clocks_per_bit:37 (* 2.03 Mbaud *)
@@ -111,6 +114,8 @@ let create (i : _ I.t) : _ O.t =
     ; init_done = reg spec (reg spec i.init_done)
     };
   { O.board
+  ; aud_pwm_level
+  ; aud_sd = vdd
   ; cmd_valid = bridge.cmd_valid
   ; cmd_we = bridge.cmd_we
   ; cmd_addr = bridge.cmd_addr

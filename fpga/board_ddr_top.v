@@ -18,6 +18,8 @@ module top (
     output wire        VGA_VS,
     input  wire        PS2_CLK,
     input  wire        PS2_DATA,
+    inout  wire        AUD_PWM,
+    output wire        AUD_SD,
     output wire [12:0] ddr2_addr,
     output wire  [2:0] ddr2_ba,
     output wire        ddr2_ras_n,
@@ -34,6 +36,10 @@ module top (
     inout  wire  [1:0] ddr2_dqs_n
 );
   wire user_clk, user_rst, init_done;
+  // The audio output is only ever pulled low or let float: the board pulls
+  // it up (Digilent's reference manual: never drive it high).
+  wire aud_pwm_level;
+  assign AUD_PWM = aud_pwm_level ? 1'bz : 1'b0;
   wire wb_ack, wb_cyc, wb_stb, wb_we;
   wire [29:0] wb_adr;
   wire [31:0] wb_dat_r, wb_dat_w;
@@ -100,6 +106,7 @@ module top (
       .CA(CA), .CB(CB), .CC(CC), .CD(CD), .CE(CE), .CF(CF), .CG(CG), .DP(DP),
       .VGA_R(VGA_R), .VGA_G(VGA_G), .VGA_B(VGA_B), .VGA_HS(VGA_HS), .VGA_VS(VGA_VS),
       .PS2_CLK(PS2_CLK), .PS2_DATA(PS2_DATA),
+      .aud_pwm_level(aud_pwm_level), .AUD_SD(AUD_SD),
       .dram_clock(user_clk),
       .dram_clear(user_rst),
       .init_done(init_done),

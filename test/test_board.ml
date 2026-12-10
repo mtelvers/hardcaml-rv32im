@@ -28,7 +28,7 @@ module Full = struct
   end
 
   let create ~memory (i : _ I.t) : _ O.t =
-    let board, pixel, to_dram = Board.create_with ~clocks_per_bit ~memory ~dram:i.dram i.board in
+    let board, pixel, to_dram, _ = Board.create_with ~clocks_per_bit ~memory ~dram:i.dram i.board in
     { board; pixel; to_dram }
   ;;
 end

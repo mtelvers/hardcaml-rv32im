@@ -12,13 +12,13 @@ mkdir -p out
 sources=$(cd "$src" && ls *.c | grep -v -E '^(doomgeneric_.*|w_file_stdc|i_sdlmusic|i_sdlsound|i_allegromusic|i_allegrosound)\.c$')
 flags=(--specs=picolibc.specs --crt0=hosted -march=rv32im -mabi=ilp32 -O2
   -DCMAP256 -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 -DNORMALUNIX -D_DEFAULT_SOURCE
-  -I "$src" -w -ffunction-sections -fdata-sections -Wl,--gc-sections
+  -DFEATURE_SOUND -I include -I "$src" -w -ffunction-sections -fdata-sections -Wl,--gc-sections
   -Wl,--defsym=__flash=0x80000000 -Wl,--defsym=__flash_size=0x200000
   -Wl,--defsym=__ram=0x80200000 -Wl,--defsym=__ram_size=0x6DFF000
   -Wl,--no-warn-rwx-segments)
 build() {
   local out=$1; shift
-  riscv64-unknown-elf-gcc "${flags[@]}" "$@" platform.c w_file_mem.c \
+  riscv64-unknown-elf-gcc "${flags[@]}" "$@" platform.c sound.c w_file_mem.c \
     $(for f in $sources; do echo "$src/$f"; done) -lm -o "out/$out"
   riscv64-unknown-elf-size "out/$out"
 }
