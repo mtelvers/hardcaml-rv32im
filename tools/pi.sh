@@ -54,6 +54,12 @@ opam exec --switch=$switch -- dune build --root . bin/rv.exe 2>&1 && ls -la _bui
     elf=${1:?usage: $0 run PROG.elf [FILE@ADDRESS]... [-- ARG...]}
     shift
     name=/tmp/rv-$$-$(basename "$elf")
+    # One program at a time: another rv on the serial port would take half
+    # of every reply.
+    if $pi 'pgrep -x rv.exe' < /dev/null > /dev/null; then
+      echo "$0: rv is already running on the Pi (another program is on the board)" >&2
+      exit 3
+    fi
     serial=$(serial_device)
     $pi_scp "$elf" "$PI_HOST:$name"
     # Files to load: copied to ~/rv-host/files unless already there.
