@@ -79,7 +79,7 @@ opam exec --switch=$switch -- dune build --root . bin/rv.exe 2>&1 && ls -la _bui
     # The FTDI driver's default 16 ms latency timer delays every small read.
     $pi "tty=\$(basename \$(readlink -f $serial));
          echo 1 | sudo -n tee /sys/bus/usb-serial/devices/\$tty/latency_timer >/dev/null;
-         RV_SERIAL='socat - $serial,b2000000,raw,echo=0' $remote/_build/default/bin/rv.exe run $name ${rv_args[*]:-};
+         RV_DDR_DEBUG=${RV_DDR_DEBUG:-} RV_SERIAL='socat - $serial,b2000000,raw,echo=0' $remote/_build/default/bin/rv.exe run $name ${rv_args[*]:-};
          status=\$?; rm -f $name; exit \$status"
     ;;
   load)

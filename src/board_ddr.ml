@@ -2,8 +2,12 @@
    MiB DDR2, through LiteDRAM (ddr/build). fpga/board_ddr_top.v instantiates
    this next to [litedram_core] and owns the DDR2 pins.
 
-   One clock: LiteDRAM's 75 MHz user clock runs everything, so Dram_bridge
-   (from ZINC, where the core had its own clock) has no synchronisers. The host
+   [create]: one clock, LiteDRAM's 75 MHz user clock, runs everything, so
+   Dram_bridge (from ZINC, where the core had its own clock) has no
+   synchronisers. [create ~own_clock:true]: the core and devices at 50 MHz
+   from their own MMCM, the bridge crossing between the two (for the
+   open-source flow, whose placer doesn't replicate the core's stall net,
+   and so doesn't make 75 MHz). The host
    must initialise the DDR2 (Doom_host.Ddr_init, through 'W' and 'Q')
    before loading a program: until then LiteDRAM holds the user port. *)
 
@@ -58,9 +62,14 @@ end
    DDR2 is 32M words. *)
 let memory = System.Cached { index_bits = 12; addr_bits = 25 }
 
-let create (i : _ I.t) : _ O.t =
-  let clock = i.dram_clock in
-  let running = i.cpu_resetn &: ~:(i.dram_clear) in
+let create ?(own_clock = false) (i : _ I.t) : _ O.t =
+  let clock, running =
+    if own_clock
+    then (
+      let clocking = Clocking.mhz_50 i.clock in
+      clocking.clock, i.cpu_resetn &: clocking.locked)
+    else i.dram_clock, i.cpu_resetn &: ~:(i.dram_clear)
+  in
   let reset =
     let free = Reg_spec.create ~clock () in
     reg free (reg free ~:running)
@@ -68,9 +77,9 @@ let create (i : _ I.t) : _ O.t =
   let from_dram = Board.From_dram.Of_signal.wires () in
   let board, _pixel, to_dram, aud_pwm_level =
     Board.create_with
-      ~clock_mhz:75
-      ~clocks_per_bit:37 (* 2.03 Mbaud *)
-      ~timeout:7_500_000
+      ~clock_mhz:(if own_clock then 50 else 75)
+      ~clocks_per_bit:(if own_clock then 25 else 37 (* 2.03 Mbaud *))
+      ~timeout:(if own_clock then 5_000_000 else 7_500_000)
       ~memory
       ~dram:from_dram
       { Board.I.clock
@@ -82,7 +91,7 @@ let create (i : _ I.t) : _ O.t =
   in
   let bridge =
     Dram_bridge.create
-      ~same_clock:true
+      ~same_clock:(not own_clock)
       { Dram_bridge.I.clock
       ; clear = reset
       ; dram_clock = i.dram_clock

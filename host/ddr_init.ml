@@ -91,6 +91,8 @@ let init_sequence ~sleep_ms link =
   issue link 0 ~a:0 ~ba:1 mrs (* EMR: OCD exit *)
 ;;
 
+let debug_bursts = ref 0
+
 (* Write a random burst to column 0 of the open row and read it back:
    which of the 8 bytes (4 per phase) came back right. *)
 let check_burst link rng =
@@ -99,6 +101,14 @@ let check_burst link rng =
   issue link wr_phase ~a:0 ~ba:0 (cas lor we lor cs lor cmd_wrdata);
   issue link rd_phase ~a:0 ~ba:0 (cas lor cs lor cmd_rddata);
   let got = List.init 2 ~f:(fun p -> read link (rddata p)) in
+  (* RV_DDR_DEBUG: the first few bursts, written and read. *)
+  if (match Sys.getenv "RV_DDR_DEBUG" with Some "" | None -> false | Some _ -> true) && !debug_bursts < 12
+  then (
+    Int.incr debug_bursts;
+    Stdio.eprintf
+      "[ddr] wrote %s read %s\n%!"
+      (String.concat ~sep:" " (List.map words ~f:(Printf.sprintf "%08x")))
+      (String.concat ~sep:" " (List.map got ~f:(Printf.sprintf "%08x"))));
   Array.init 8 ~f:(fun k ->
     let p = k / 4
     and shift = 8 * (k % 4) in
