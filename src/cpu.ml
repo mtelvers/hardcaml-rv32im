@@ -66,6 +66,10 @@ module O = struct
     ; pending_we : 'a (* M's register write, landing at the end of this cycle *)
     ; pending_rd : 'a [@bits 5]
     ; pending_value : 'a [@bits 32]
+      (* For counting, each for one (unstalled) cycle: *)
+    ; perf_load_use : 'a (* X waiting for a load *)
+    ; perf_redirect : 'a (* a jump or taken branch (or FENCE) *)
+    ; perf_mop : 'a (* X busy multiplying or dividing *)
     }
   [@@deriving hardcaml]
 end
@@ -422,5 +426,8 @@ let create (i : _ I.t) : _ O.t =
   ; pending_we = m_writes
   ; pending_rd = m_rd.value
   ; pending_value = m_result
+  ; perf_load_use = running.value &: load_use &: enable
+  ; perf_redirect = redirect &: enable
+  ; perf_mop = running.value &: x_valid.value &: is_mop &: ~:m_done &: ~:load_use &: enable
   }
 ;;

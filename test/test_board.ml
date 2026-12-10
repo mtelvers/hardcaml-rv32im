@@ -259,6 +259,7 @@ let%expect_test "with DDR2 (simulated) behind the cache: load, run, read back" =
   let memory = System.Cached { index_bits = 4; addr_bits = 20 } in
   let link, _ = simulated_board ~memory () in
   run_program link "hello";
+  Stdio.print_s [%sexp (Protocol.perf link : Protocol.perf)];
   run_program link "board_echo" ~input:"through the cache\n";
   (* Written through the cache, then read back past it (16 lines: these
      two addresses share one). *)
@@ -269,6 +270,8 @@ let%expect_test "with DDR2 (simulated) behind the cache: load, run, read back" =
   [%expect {|
     "Hello, RISC-V!\n"
     (true 0x5555 128 false)
+    ((memory_stalls 89) (load_use 31) (redirects 19) (mul_div 0) (i_misses 0)
+     (d_misses 3) (evictions 2))
     "echo> THROUGH THE CACHE\n"
     (true 0x5555 488 false)
     (0x4030201 0x8070605)

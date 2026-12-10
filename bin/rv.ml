@@ -174,6 +174,18 @@ let run path ~files ~args =
       s.instructions
       s.cycles
       (t2 -. t1);
+    let p = Protocol.perf link in
+    let share n = 100. *. Float.of_int n /. Float.of_int (Int.max 1 s.cycles) in
+    Stdio.eprintf
+      "[rv] cycles: %.1f%% memory stalls, %.1f%% load-use, %.1f%% redirects, %.1f%% mul/div; \
+       misses: %d instruction, %d data, %d written back\n"
+      (share p.memory_stalls)
+      (share p.load_use)
+      (share p.redirects)
+      (share p.mul_div)
+      p.i_misses
+      p.d_misses
+      p.evictions;
     if s.illegal
     then (
       Stdio.eprintf "[rv] illegal instruction %08x at %08x\n" s.instruction s.pc;

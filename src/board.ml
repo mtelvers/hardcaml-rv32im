@@ -15,6 +15,10 @@
         exit value
    'X'  stop the core
    'P'  ping                                     -> "RV32"
+   'T'  performance counters (since 'G')         -> 7 x 8 bytes, big-endian:
+        cycles stalled on memory, load-use bubbles, redirects (jumps and
+        taken branches), multiply/divide cycles, instruction misses, data
+        misses, dirty lines written back
    'W'  write DDR2 controller register [address] (a byte address) -> "k"
    'Q'  read DDR2 controller register [address]                  -> 4 bytes
 
@@ -144,7 +148,7 @@ let no_dram =
 ;;
 
 let escape = 0xFE
-let response_bytes = 32
+let response_bytes = 56
 
 let create_with
   ?(clocks_per_bit = 25)
@@ -302,8 +306,21 @@ let create_with
   let done_ = [ received <--. 0; sm.set_next Receive ] in
   let instret = reg 64 in
   let cycles = reg 64 in
+  let counting = cpu.running &: ~:(exited.value) in
+  let perf =
+    List.map
+      [ system.busy
+      ; cpu.perf_load_use
+      ; cpu.perf_redirect
+      ; cpu.perf_mop
+      ; system.perf_i_miss
+      ; system.perf_d_miss
+      ; system.perf_evict
+      ]
+      ~f:(fun event -> event, reg 64)
+  in
   let le32 w = concat_lsb (List.rev (split_lsb ~part_width:8 w)) in
-  let known = [ 'D'; 'Y'; 'B'; 'G'; 'S'; 'X'; 'P'; 'W'; 'Q' ] in
+  let known = [ 'D'; 'Y'; 'B'; 'G'; 'S'; 'X'; 'P'; 'W'; 'Q'; 'T' ] in
   let has_dram =
     match memory with
     | Bram _ -> gnd
@@ -322,6 +339,9 @@ let create_with
     ; (* Not after the exit, while the program spins and its output drains. *)
       when_ (cpu.running &: ~:(exited.value)) [ cycles <-- cycles.value +:. 1 ]
     ; when_ (cpu.at_instruction &: ~:(exited.value)) [ instret <-- instret.value +:. 1 ]
+    ; proc
+        (List.map perf ~f:(fun (event, count) ->
+           when_ (counting &: event) [ count <-- count.value +:. 1 ]))
     ; when_ device_exit [ exited <--. 1; exit_value <-- device_exit_value ]
     ; when_ ~:busy [ load_pending <--. 0 ]
     ; sm.switch
@@ -364,6 +384,7 @@ let create_with
                     ; exited <--. 0
                     ; cycles <--. 0
                     ; instret <--. 0
+                    ; proc (List.map perf ~f:(fun (_, count) -> count <--. 0))
                     ; received <--. 0
                     ; host_escape <--. 0
                     ; out_escape <--. 0
@@ -372,7 +393,7 @@ let create_with
                 ; ( char 'S'
                   , [ received <--. 0 ]
                     @ reply
-                        ~bytes:response_bytes
+                        ~bytes:32
                         (concat_msb
                            [ has_dram
                            ; dram.init_done
@@ -389,6 +410,11 @@ let create_with
                            ; exit_value.value
                            ]) )
                 ; char 'X', [ core_reset <-- vdd ] @ done_
+                ; ( char 'T'
+                  , [ received <--. 0 ]
+                    @ reply
+                        ~bytes:(8 * List.length perf)
+                        (concat_msb (List.map perf ~f:(fun (_, count) -> count.value))) )
                 ; ( char 'P'
                   , [ received <--. 0 ]
                     @ reply ~bytes:4 (concat_msb (List.map [ 'R'; 'V'; '3'; '2' ] ~f:char)) )

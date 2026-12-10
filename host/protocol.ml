@@ -110,6 +110,31 @@ let status link =
   }
 ;;
 
+type perf =
+  { memory_stalls : int
+  ; load_use : int
+  ; redirects : int
+  ; mul_div : int
+  ; i_misses : int
+  ; d_misses : int
+  ; evictions : int
+  }
+[@@deriving sexp_of]
+
+let perf link =
+  link.send (packet 'T' ~address:0 ~data:0);
+  let r = link.receive 56 in
+  let get n = (get_be32 r (8 * n) lsl 32) lor get_be32 r ((8 * n) + 4) in
+  { memory_stalls = get 0
+  ; load_use = get 1
+  ; redirects = get 2
+  ; mul_div = get 3
+  ; i_misses = get 4
+  ; d_misses = get 5
+  ; evictions = get 6
+  }
+;;
+
 (* While the program runs: its output, unescaped, until it stops. [output]
    gets each piece as it arrives. *)
 let terminal link ~output =

@@ -69,6 +69,9 @@ module O = struct
     ; mem_we : 'a
     ; mem_addr : 'a [@bits 32] (* line address: word address / 8 *)
     ; mem_wdata : 'a [@bits 256]
+    ; perf_i_miss : 'a (* for one cycle per miss *)
+    ; perf_d_miss : 'a
+    ; perf_evict : 'a (* a dirty line written back *)
     }
   [@@deriving hardcaml]
 end
@@ -372,5 +375,8 @@ let create ?(name = "cache") ~addr_bits ~index_bits (i : _ I.t) : _ O.t =
   ; mem_we = mem_we.value
   ; mem_addr = mem_addr.value
   ; mem_wdata = mem_wdata.value
+  ; perf_i_miss = sm.is I_check &: ~:(hit tag_i ri_addr.value)
+  ; perf_d_miss = running &: ~:d_ok
+  ; perf_evict = sm.is Evict_send &: i.mem_ready
   }
 ;;

@@ -87,6 +87,9 @@ module O = struct
     ; mem_we : 'a
     ; mem_addr : 'a [@bits 32] (* 8-word lines *)
     ; mem_wdata : 'a [@bits 256]
+    ; perf_i_miss : 'a
+    ; perf_d_miss : 'a
+    ; perf_evict : 'a
     }
   [@@deriving hardcaml]
 end
@@ -211,6 +214,9 @@ let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
           ; mem_we = cache.mem_we
           ; mem_addr = cache.mem_addr
           ; mem_wdata = cache.mem_wdata
+          ; perf_i_miss = cache.perf_i_miss
+          ; perf_d_miss = cache.perf_d_miss
+          ; perf_evict = cache.perf_evict
           } )
   in
   let bus =
@@ -241,6 +247,9 @@ let create ~memory ~devices (i : _ I.t) : _ O.t * _ =
       ; mem_we = gnd
       ; mem_addr = zero 32
       ; mem_wdata = zero 256
+      ; perf_i_miss = gnd
+      ; perf_d_miss = gnd
+      ; perf_evict = gnd
       }
   , bus )
 ;;
